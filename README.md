@@ -91,3 +91,8 @@ projections. A test uses two OS processes and separate replica SQLite storage.
 It is **trusted C++ host-only**, not a compiled Oreslang actor, network transport,
 distributed leader election, or production guest ABI. [Issue #10](https://github.com/ores-truffle-oreslang/oreslang-durable-objects.ores/issues/10)
 tracks the missing Oreslang guest integration and cross-backend parity.
+
+
+## Primary/backup process-pair reference (host-only)
+
+`native/include/ores/durable/primary_backup_store_v1.hpp` contains an opt-in same-host SQLite/WAL process-pair ownership and fenced state store. A primary lease is renewed by its owner; a backup takes over after expiry with a higher epoch. The lease/epoch check and state + receipt + outbox transaction are atomic. It is **not** a multi-host quorum protocol, shared-network-filesystem design, guest actor runtime, or production HA guarantee. See [PRIMARY_BACKUP_PROCESS_PAIR_V1.md](docs/PRIMARY_BACKUP_PROCESS_PAIR_V1.md). The forked-process test is `primary_backup_store_v1_test`; report its exact execution separately from hosted CI and guest parity.
