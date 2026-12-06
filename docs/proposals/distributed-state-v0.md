@@ -1,0 +1,4 @@
+# Durable distributed state v0 (proposal)
+Implement a storage adapter with atomic compare-epoch-and-append, committed-index reads, snapshot installation and durable request deduplication. Acknowledge only after quorum durable commit in linearizable mode. SQLite is a local storage adapter, not a consensus mechanism.
+Start with fixed three-member groups and an established Raft implementation; defer membership changes until joint consensus is qualified. Snapshot includes schema version, actor identity, last included term/index and deduplication state. Reject stale snapshots and verify integrity before installation.
+Tests: crash before/after durable append, lost reply, stale leader, minority partition, corrupted snapshot, restart and replay. Check linearizability of completed histories and committed-prefix preservation. No runtime implementation yet.
