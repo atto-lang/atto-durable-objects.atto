@@ -72,6 +72,7 @@ jobs:
           echo "ACTOR_SYNC_TWO_PROCESS_ASAN_UBSAN_PASS=$EXPECTED_SHA"
           echo "ACTOR_SYNC_HARDENING_ASAN_UBSAN_PASS=$EXPECTED_SHA"
           echo "EXACT_HEAD_NATIVE_ASAN_UBSAN_PASS=${{ github.event.pull_request.head.sha || github.sha }}"
+          echo "PRIMARY_BACKUP_PROCESS_PAIR_ASAN_UBSAN_PASS=$EXPECTED_SHA"
   thread-sanitizer:
     name: GCC ThreadSanitizer
     runs-on: ubuntu-latest
