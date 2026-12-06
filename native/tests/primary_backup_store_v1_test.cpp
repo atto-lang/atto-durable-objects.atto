@@ -1,0 +1,28 @@
+#include "ores/durable/primary_backup_store_v1.hpp"
+#include <cassert>
+#include <filesystem>
+#include <stdexcept>
+#include <string>
+#include <sys/wait.h>
+#include <unistd.h>
+using namespace ores::durable;
+static void child_exit(pid_t p,int expected){int s=0;assert(waitpid(p,&s,0)==p);assert(WIFEXITED(s));assert(WEXITSTATUS(s)==expected);}
+int main(){
+ char dir[]="/tmp/atto-primary-backup-XXXXXX";assert(mkdtemp(dir)!=nullptr);const std::string db=std::string(dir)+"/pb.sqlite";
+ const PrimaryBackupKeyV1 key{"tenant-1","payments","PaymentActor","account-7"};
+ {PrimaryBackupStoreV1 s(db);s.register_actor(key,"payment.v1","0");}
+ int fds[2];assert(pipe(fds)==0);pid_t child=fork();assert(child>=0);
+ if(child==0){close(fds[0]);try{PrimaryBackupStoreV1 p(db);auto t=p.claim(key,"process-A",1000,5000);auto c=p.commit(t,1001,0,"deposit-1","amount=10","payment.v1","10","event-1","receipt-1");if(c.duplicate||c.revision!=1)_exit(11);long long values[2]={t.epoch,t.lease_until_ms};if(write(fds[1],values,sizeof(values))!=sizeof(values))_exit(12);_exit(0);}catch(...){_exit(13);}}
+ close(fds[1]);long long values[2]={};assert(read(fds[0],values,sizeof(values))==sizeof(values));close(fds[0]);child_exit(child,0);
+ PrimaryBackupTokenV1 old{key,"process-A",values[0],values[1]};
+ {PrimaryBackupStoreV1 b(db);bool busy=false;try{(void)b.claim(key,"process-B",1002,5000);}catch(const PrimaryBackupLeaseBusyV1&){busy=true;}assert(busy);
+ auto t=b.claim(key,"process-B",6000,5000);assert(t.epoch==old.epoch+1);
+ bool stale=false;try{(void)b.commit(old,6001,1,"deposit-2","amount=5","payment.v1","15","event-2","bad");}catch(const PrimaryBackupStaleV1&){stale=true;}assert(stale);
+ auto c=b.commit(t,6001,1,"deposit-2","amount=5","payment.v1","15","event-2","receipt-2");assert(!c.duplicate&&c.revision==2&&c.reply=="receipt-2");
+ auto d=b.commit(t,6002,0,"deposit-2","amount=5","payment.v1","ignored","ignored","ignored");assert(d.duplicate&&d.revision==2&&d.reply=="receipt-2");
+ bool collision=false;try{(void)b.commit(t,6003,2,"deposit-2","amount=6","payment.v1","16","event-3","bad");}catch(const std::logic_error&){collision=true;}assert(collision);
+ bool cas=false;try{(void)b.commit(t,6003,1,"deposit-3","amount=1","payment.v1","16","event-3","bad");}catch(const std::logic_error&){cas=true;}assert(cas);
+ auto s=b.snapshot(key);assert(s.epoch==t.epoch&&s.revision==2&&s.state=="15"&&s.owner=="process-B");
+ bool clock=false;try{(void)b.claim(key,"process-C",5999,1000);}catch(const std::logic_error&){clock=true;}assert(clock);}
+ std::filesystem::remove_all(dir);
+}
