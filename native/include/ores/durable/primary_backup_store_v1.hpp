@@ -24,7 +24,9 @@ public:
   const int rc=sqlite3_open_v2(path.c_str(),&db_,SQLITE_OPEN_READWRITE|SQLITE_OPEN_CREATE|SQLITE_OPEN_FULLMUTEX,nullptr);
   if(rc!=SQLITE_OK){std::string e=db_?sqlite3_errmsg(db_):"sqlite open failed";if(db_)sqlite3_close(db_);db_=nullptr;throw std::runtime_error(e);}
   try{
-   sqlite3_busy_timeout(db_,5000);exec("PRAGMA journal_mode=WAL");exec("PRAGMA synchronous=FULL");exec("PRAGMA foreign_keys=ON");
+   sqlite3_busy_timeout(db_,5000);exec("PRAGMA journal_mode=WAL");
+   { Stmt mode(db_,"PRAGMA journal_mode"); if(mode.step()!=SQLITE_ROW||mode.str(0)!="wal")throw std::runtime_error("primary/backup store requires SQLite WAL"); }
+   exec("PRAGMA synchronous=FULL");exec("PRAGMA foreign_keys=ON");
    exec("CREATE TABLE IF NOT EXISTS pb_actor_v1(tenant TEXT NOT NULL,space TEXT NOT NULL,actor_type TEXT NOT NULL,id TEXT NOT NULL,epoch INTEGER NOT NULL CHECK(epoch>=0),revision INTEGER NOT NULL CHECK(revision>=0),owner TEXT NOT NULL,lease_until_ms INTEGER NOT NULL CHECK(lease_until_ms>=0),schema_fp TEXT NOT NULL,state BLOB NOT NULL,PRIMARY KEY(tenant,space,actor_type,id)) WITHOUT ROWID");
    exec("CREATE TABLE IF NOT EXISTS pb_receipt_v1(tenant TEXT NOT NULL,space TEXT NOT NULL,actor_type TEXT NOT NULL,id TEXT NOT NULL,op_id TEXT NOT NULL,command BLOB NOT NULL,schema_fp TEXT NOT NULL,revision INTEGER NOT NULL,reply BLOB NOT NULL,PRIMARY KEY(tenant,space,actor_type,id,op_id),FOREIGN KEY(tenant,space,actor_type,id) REFERENCES pb_actor_v1(tenant,space,actor_type,id)) WITHOUT ROWID");
    exec("CREATE TABLE IF NOT EXISTS pb_outbox_v1(tenant TEXT NOT NULL,space TEXT NOT NULL,actor_type TEXT NOT NULL,id TEXT NOT NULL,revision INTEGER NOT NULL,epoch INTEGER NOT NULL,op_id TEXT NOT NULL,event BLOB NOT NULL,PRIMARY KEY(tenant,space,actor_type,id,revision),FOREIGN KEY(tenant,space,actor_type,id) REFERENCES pb_actor_v1(tenant,space,actor_type,id)) WITHOUT ROWID");
@@ -40,7 +42,9 @@ public:
   key(k);label(schema);bound(initial,max_state);Tx tx(*this);
   Stmt i(db_,"INSERT OR IGNORE INTO pb_actor_v1 VALUES(?,?,?,?,0,0,'',0,?,?)");bind(i,k);i.text(5,schema);i.blob(6,initial);i.done();
   Stmt q(db_,"SELECT schema_fp,state FROM pb_actor_v1 WHERE tenant=? AND space=? AND actor_type=? AND id=?");bind(q,k);
-  if(q.step()!=SQLITE_ROW||q.str(0)!=schema||q.blob(1)!=initial)throw std::logic_error("actor exists with different initial state/schema");tx.commit();
+  if(q.step()!=SQLITE_ROW||q.str(0)!=schema||q.blob(1)!=initial)
+   throw std::logic_error("actor exists with different initial state/schema");
+  tx.commit();
  }
  PrimaryBackupTokenV1 claim(const PrimaryBackupKeyV1&k,std::string_view owner,std::int64_t now,std::int64_t lease){
   std::lock_guard<std::mutex> guard(mu_);
@@ -65,9 +69,19 @@ public:
   Tx tx(*this);clock(now);std::int64_t epoch=0,rev=0,until=0;std::string owner,current_schema;
   {Stmt q(db_,"SELECT epoch,revision,owner,lease_until_ms,schema_fp FROM pb_actor_v1 WHERE tenant=? AND space=? AND actor_type=? AND id=?");bind(q,t.key);if(q.step()!=SQLITE_ROW)throw std::logic_error("unknown actor");epoch=q.num(0);rev=q.num(1);owner=q.str(2);until=q.num(3);current_schema=q.str(4);}
   // Lease+epoch checked in same BEGIN IMMEDIATE transaction as state/receipt/outbox.
-  if(epoch!=t.epoch||owner!=t.owner||until<=now)throw PrimaryBackupStaleV1();if(schema!=current_schema)throw std::logic_error("actor schema mismatch");
-  {Stmt q(db_,"SELECT command,schema_fp,revision,reply FROM pb_receipt_v1 WHERE tenant=? AND space=? AND actor_type=? AND id=? AND op_id=?");bind(q,t.key);q.text(5,op);if(q.step()==SQLITE_ROW){if(q.blob(0)!=command||q.str(1)!=schema)throw std::logic_error("operation ID reused with different command/schema");PrimaryBackupCommitV1 r{q.num(2),q.blob(3),true};tx.commit();return r;}}
-  if(rev!=expected)throw std::logic_error("actor revision conflict");if(rev==std::numeric_limits<std::int64_t>::max())throw std::overflow_error("revision exhausted");const auto next=rev+1;
+  if(epoch!=t.epoch||owner!=t.owner||until<=now)
+   throw PrimaryBackupStaleV1();
+  if(schema!=current_schema)throw std::logic_error("actor schema mismatch");
+  {Stmt q(db_,"SELECT command,schema_fp,revision,reply FROM pb_receipt_v1 WHERE tenant=? AND space=? AND actor_type=? AND id=? AND op_id=?");bind(q,t.key);q.text(5,op);if(q.step()==SQLITE_ROW){if(q.blob(0)!=command||q.str(1)!=schema)
+    throw std::logic_error("operation ID reused with different command/schema");
+   { Stmt out(db_,"SELECT event FROM pb_outbox_v1 WHERE tenant=? AND space=? AND actor_type=? AND id=? AND revision=?");
+     bind(out,t.key);out.i64(5,q.num(2));
+     if(out.step()!=SQLITE_ROW||out.blob(0)!=event)
+       throw std::logic_error("operation ID replay changed the outbox event"); }
+   PrimaryBackupCommitV1 r{q.num(2),q.blob(3),true};tx.commit();return r;}}
+  if(rev!=expected)throw std::logic_error("actor revision conflict");
+  if(rev==std::numeric_limits<std::int64_t>::max())throw std::overflow_error("revision exhausted");
+  const auto next=rev+1;
   {Stmt u(db_,"UPDATE pb_actor_v1 SET revision=?,state=? WHERE tenant=? AND space=? AND actor_type=? AND id=? AND epoch=? AND owner=? AND lease_until_ms>?");u.i64(1,next);u.blob(2,state);bind(u,t.key,3);u.i64(7,t.epoch);u.text(8,t.owner);u.i64(9,now);u.done();if(sqlite3_changes(db_)!=1)throw PrimaryBackupStaleV1();}
   {Stmt i(db_,"INSERT INTO pb_receipt_v1 VALUES(?,?,?,?,?,?,?,?,?)");bind(i,t.key);i.text(5,op);i.blob(6,command);i.text(7,schema);i.i64(8,next);i.blob(9,reply);i.done();}
   {Stmt i(db_,"INSERT INTO pb_outbox_v1 VALUES(?,?,?,?,?,?,?,?)");bind(i,t.key);i.i64(5,next);i.i64(6,t.epoch);i.text(7,op);i.blob(8,event);i.done();}
