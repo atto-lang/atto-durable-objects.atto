@@ -4,6 +4,7 @@
 #include <sqlite3.h>
 #include <cstdint>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -35,12 +36,14 @@ public:
  PrimaryBackupStoreV1(const PrimaryBackupStoreV1&)=delete;PrimaryBackupStoreV1&operator=(const PrimaryBackupStoreV1&)=delete;
 
  void register_actor(const PrimaryBackupKeyV1&k,std::string_view schema,std::string_view initial){
+  std::lock_guard<std::mutex> guard(mu_);
   key(k);label(schema);bound(initial,max_state);Tx tx(*this);
   Stmt i(db_,"INSERT OR IGNORE INTO pb_actor_v1 VALUES(?,?,?,?,0,0,'',0,?,?)");bind(i,k);i.text(5,schema);i.blob(6,initial);i.done();
   Stmt q(db_,"SELECT schema_fp,state FROM pb_actor_v1 WHERE tenant=? AND space=? AND actor_type=? AND id=?");bind(q,k);
   if(q.step()!=SQLITE_ROW||q.str(0)!=schema||q.blob(1)!=initial)throw std::logic_error("actor exists with different initial state/schema");tx.commit();
  }
  PrimaryBackupTokenV1 claim(const PrimaryBackupKeyV1&k,std::string_view owner,std::int64_t now,std::int64_t lease){
+  std::lock_guard<std::mutex> guard(mu_);
   key(k);label(owner);time_bounds(now,lease);Tx tx(*this);clock(now);
   std::int64_t epoch=0,until=0;std::string old;
   {Stmt q(db_,"SELECT epoch,owner,lease_until_ms FROM pb_actor_v1 WHERE tenant=? AND space=? AND actor_type=? AND id=?");bind(q,k);if(q.step()!=SQLITE_ROW)throw std::logic_error("unknown actor");epoch=q.num(0);old=q.str(1);until=q.num(2);}
@@ -50,12 +53,14 @@ public:
   tx.commit();return {k,std::string(owner),epoch,until};
  }
  PrimaryBackupTokenV1 renew(const PrimaryBackupTokenV1&t,std::int64_t now,std::int64_t lease){
+  std::lock_guard<std::mutex> guard(mu_);
   token(t);time_bounds(now,lease);Tx tx(*this);clock(now);
   Stmt u(db_,"UPDATE pb_actor_v1 SET lease_until_ms=? WHERE tenant=? AND space=? AND actor_type=? AND id=? AND epoch=? AND owner=? AND lease_until_ms>? AND epoch>0");
   u.i64(1,now+lease);bind(u,t.key,2);u.i64(6,t.epoch);u.text(7,t.owner);u.i64(8,now);u.done();if(sqlite3_changes(db_)!=1)throw PrimaryBackupStaleV1();
   tx.commit();auto r=t;r.lease_until_ms=now+lease;return r;
  }
  PrimaryBackupCommitV1 commit(const PrimaryBackupTokenV1&t,std::int64_t now,std::int64_t expected,std::string_view op,std::string_view command,std::string_view schema,std::string_view state,std::string_view event,std::string_view reply){
+  std::lock_guard<std::mutex> guard(mu_);
   token(t);label(op);label(schema);if(now<0||expected<0)throw std::invalid_argument("invalid time/revision");bound(command,max_command);bound(state,max_state);bound(event,max_event);bound(reply,max_reply);
   Tx tx(*this);clock(now);std::int64_t epoch=0,rev=0,until=0;std::string owner,current_schema;
   {Stmt q(db_,"SELECT epoch,revision,owner,lease_until_ms,schema_fp FROM pb_actor_v1 WHERE tenant=? AND space=? AND actor_type=? AND id=?");bind(q,t.key);if(q.step()!=SQLITE_ROW)throw std::logic_error("unknown actor");epoch=q.num(0);rev=q.num(1);owner=q.str(2);until=q.num(3);current_schema=q.str(4);}
@@ -69,11 +74,12 @@ public:
   tx.commit();return {next,std::string(reply),false};
  }
  PrimaryBackupSnapshotV1 snapshot(const PrimaryBackupKeyV1&k){
+  std::lock_guard<std::mutex> guard(mu_);
   key(k);Stmt q(db_,"SELECT epoch,revision,owner,lease_until_ms,schema_fp,state FROM pb_actor_v1 WHERE tenant=? AND space=? AND actor_type=? AND id=?");bind(q,k);if(q.step()!=SQLITE_ROW)throw std::logic_error("unknown actor");return {q.num(0),q.num(1),q.num(3),q.str(2),q.str(4),q.blob(5)};
  }
 private:
  static constexpr std::size_t max_label=256,max_state=1u<<20,max_command=1u<<20,max_event=1u<<20,max_reply=1u<<20;
- static constexpr std::int64_t max_lease=60000;sqlite3*db_=nullptr;
+ static constexpr std::int64_t max_lease=60000;sqlite3*db_=nullptr;std::mutex mu_;
  void exec(const char*s){char*e=nullptr;int rc=sqlite3_exec(db_,s,nullptr,nullptr,&e);if(rc!=SQLITE_OK){std::string m=e?e:sqlite3_errmsg(db_);sqlite3_free(e);throw std::runtime_error(m);}}
  class Stmt{public:sqlite3_stmt*p=nullptr;Stmt(sqlite3*d,const char*s){if(sqlite3_prepare_v2(d,s,-1,&p,nullptr)!=SQLITE_OK)throw std::runtime_error(sqlite3_errmsg(d));}~Stmt(){if(p)sqlite3_finalize(p);}void text(int i,std::string_view s){if(sqlite3_bind_text(p,i,s.data(),static_cast<int>(s.size()),SQLITE_TRANSIENT)!=SQLITE_OK)throw std::runtime_error("text bind failed");}void blob(int i,std::string_view s){const char z=0;if(sqlite3_bind_blob(p,i,s.empty()?static_cast<const void*>(&z):s.data(),static_cast<int>(s.size()),SQLITE_TRANSIENT)!=SQLITE_OK)throw std::runtime_error("blob bind failed");}void i64(int i,std::int64_t n){if(sqlite3_bind_int64(p,i,n)!=SQLITE_OK)throw std::runtime_error("integer bind failed");}int step(){int r=sqlite3_step(p);if(r!=SQLITE_ROW&&r!=SQLITE_DONE)throw std::runtime_error(sqlite3_errmsg(sqlite3_db_handle(p)));return r;}void done(){if(step()!=SQLITE_DONE)throw std::logic_error("unexpected row");}std::int64_t num(int i)const{return sqlite3_column_int64(p,i);}std::string str(int i)const{auto*v=sqlite3_column_text(p,i);return v?reinterpret_cast<const char*>(v):"";}std::string blob(int i)const{auto*v=static_cast<const char*>(sqlite3_column_blob(p,i));int n=sqlite3_column_bytes(p,i);return std::string(v?v:"",static_cast<std::size_t>(n));}};
  class Tx{PrimaryBackupStoreV1&s_;bool done_=false;public:explicit Tx(PrimaryBackupStoreV1&s):s_(s){s_.exec("BEGIN IMMEDIATE");}~Tx(){if(!done_)sqlite3_exec(s_.db_,"ROLLBACK",nullptr,nullptr,nullptr);}void commit(){s_.exec("COMMIT");done_=true;}};
