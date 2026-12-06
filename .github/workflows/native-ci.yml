@@ -72,6 +72,11 @@ jobs:
           echo "ACTOR_SYNC_TWO_PROCESS_ASAN_UBSAN_PASS=$EXPECTED_SHA"
           echo "ACTOR_SYNC_HARDENING_ASAN_UBSAN_PASS=$EXPECTED_SHA"
           echo "EXACT_HEAD_NATIVE_ASAN_UBSAN_PASS=${{ github.event.pull_request.head.sha || github.sha }}"
+          "$CXX" -std=c++17 -pthread -O1 -g -Wall -Wextra -Wpedantic -Werror -UNDEBUG \\
+            -fno-omit-frame-pointer -fsanitize=address,undefined -Inative/include \\
+            native/tests/primary_backup_store_v1_test.cpp -lsqlite3 \\
+            -o "$RUNNER_TEMP/primary-backup-process-pair"
+          "$RUNNER_TEMP/primary-backup-process-pair"
           echo "PRIMARY_BACKUP_PROCESS_PAIR_ASAN_UBSAN_PASS=$EXPECTED_SHA"
   thread-sanitizer:
     name: GCC ThreadSanitizer
