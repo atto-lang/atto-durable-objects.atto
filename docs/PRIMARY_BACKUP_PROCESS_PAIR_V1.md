@@ -1,0 +1,47 @@
+# Primary/backup process-pair reference v1
+
+**Status:** bounded host-side implementation candidate. Same-host, local-filesystem SQLite/WAL only. Not a multi-host consensus protocol, guest actor runtime, or production HA service.
+
+## Purpose
+
+PrimaryBackupStoreV1 provides a real process-pair failover substrate that is stricter than manually incrementing an actor epoch. One process holds the current lease; a standby can take over after expiry. Ownership epoch, lease deadline, state revision, command receipt and outbox event are persisted in the same local SQLite database.
+
+## Invariants
+
+1. Actor identity is the full (tenant, namespace, actor_type, object_id) tuple.
+2. A new owner is assigned only after the prior lease expires. The epoch increases monotonically and exhaustion fails closed.
+3. The same active owner may renew without changing the epoch. Another owner cannot renew or claim an unexpired lease.
+4. Lease expiry is not enough by itself to authorize a write. Each commit checks owner, epoch and lease_until_ms > now inside the same BEGIN IMMEDIATE transaction that writes state, receipt and outbox event.
+5. State revision uses compare-and-swap. State, immutable command receipt and outbox event commit atomically.
+6. A repeated operation ID with identical command bytes and schema returns the original receipt; a changed command/schema is rejected.
+7. A stale or expired primary cannot write after takeover. A backup receives a strictly newer epoch before it can commit.
+8. The trusted host clock is persisted as a high-water mark. Clock rollback fails closed. Host time is supplied by trusted process code, never guest code.
+9. Payloads, labels and lease durations are bounded. A store handle serializes methods with a mutex.
+10. WAL and synchronous FULL are configured by the store.
+
+## Run
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
+cmake --build build --parallel
+ctest --test-dir build --output-on-failure
+```
+
+The focused test primary_backup_store_v1_test forks a real child process. Process A claims the primary lease and commits a state transition. Process B cannot take over while the lease is valid, exercises lease renewal, then takes over at expiry with a higher epoch. It verifies the old token is rejected, performs the next state transition, replays the same command without a second effect, rejects a changed payload under the same command ID, checks revision-CAS and clock rollback.
+
+## Hard boundary / non-claims
+
+- Both processes must access the same local host SQLite WAL database on a filesystem with SQLite locking semantics. Do not use this as a shared-NFS or multi-region database.
+- Lease acquisition is not Raft, Paxos, a quorum, or a distributed membership protocol. There is one shared SQLite serialization point.
+- The host-supplied time is trusted input. Clock rollback is detected; arbitrary forward clock jumps can cause early lease expiry and availability loss. Epoch fencing protects storage writes after a new owner is installed, but operational time synchronization still matters.
+- This is a host storage/ownership state machine, not yet wired into SqliteActorSync, the actor scheduler, language-level ActorRef, authenticated ingress, or compiled AttoLang guest execution.
+- It does not provide cross-machine replication, automatic process supervision, network delivery, remote effect exactly-once, regional failover, Byzantine fault tolerance, or unbounded liveness.
+- The outbox event is committed atomically but no remote dispatcher/acknowledgment protocol is implemented here.
+
+## Required next steps before any distributed claim
+
+1. Integrate the authority with the real actor scheduler so all state publication and side effects use the current token.
+2. Add a real supervisor that monitors primary process health and launches the standby without bypassing lease expiry/fencing.
+3. For multi-host operation, replace shared-file SQLite ownership with a reviewed consensus-backed authority and replicated storage protocol; do not merely put SQLite on a network filesystem.
+4. Execute crash-at-every-boundary, lease-expiry race, clock-jump, storage-full and process-kill tests under exact-head CI, GCC/Clang sanitizers and ThreadSanitizer.
+5. Add backend guest fixtures and separately qualify Java, Rust, LLVM, Forge, .NET, Wasm, JS and Cranelift capability status.
