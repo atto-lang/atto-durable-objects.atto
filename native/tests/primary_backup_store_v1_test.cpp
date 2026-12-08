@@ -22,10 +22,13 @@ int main(){
  auto t=b.claim(key,"process-B",6002,5000);assert(t.epoch==old.epoch+1);
  bool stale=false;try{(void)b.commit(old,6003,1,"deposit-2","amount=5","payment.v1","15","event-2","bad");}catch(const PrimaryBackupStaleV1&){stale=true;}assert(stale);
  auto c=b.commit(t,6005,1,"deposit-2","amount=5","payment.v1","15","event-2","receipt-2");assert(!c.duplicate&&c.revision==2&&c.reply=="receipt-2");
- auto d=b.commit(t,6004,0,"deposit-2","amount=5","payment.v1","ignored","ignored","ignored");assert(d.duplicate&&d.revision==2&&d.reply=="receipt-2");
- bool collision=false;try{(void)b.commit(t,6005,2,"deposit-2","amount=6","payment.v1","16","event-3","bad");}catch(const std::logic_error&){collision=true;}assert(collision);
- bool cas=false;try{(void)b.commit(t,6003,1,"deposit-3","amount=1","payment.v1","16","event-3","bad");}catch(const std::logic_error&){cas=true;}assert(cas);
+ // Lost reply retry: valid clock, same immutable command and event, original result.
+ auto d=b.commit(t,6006,0,"deposit-2","amount=5","payment.v1","ignored","event-2","ignored");assert(d.duplicate&&d.revision==2&&d.reply=="receipt-2");
+ bool event_collision=false;try{(void)b.commit(t,6007,2,"deposit-2","amount=5","payment.v1","15","changed-event","bad");}catch(const std::logic_error& e){event_collision=std::string(e.what()).find("outbox event")!=std::string::npos;}assert(event_collision);
+ bool rollback_retry=false;try{(void)b.commit(t,6005,0,"deposit-2","amount=5","payment.v1","ignored","event-2","ignored");}catch(const std::logic_error& e){rollback_retry=std::string(e.what()).find("clock moved backwards")!=std::string::npos;}assert(rollback_retry);
+ bool collision=false;try{(void)b.commit(t,6007,2,"deposit-2","amount=6","payment.v1","16","event-3","bad");}catch(const std::logic_error& e){collision=std::string(e.what()).find("different command/schema")!=std::string::npos;}assert(collision);
+ bool cas=false;try{(void)b.commit(t,6007,1,"deposit-3","amount=1","payment.v1","16","event-3","bad");}catch(const std::logic_error& e){cas=std::string(e.what()).find("revision conflict")!=std::string::npos;}assert(cas);
  auto s=b.snapshot(key);assert(s.epoch==t.epoch&&s.revision==2&&s.state=="15"&&s.owner=="process-B");
- bool clock=false;try{(void)b.claim(key,"process-C",6004,1000);}catch(const std::logic_error&){clock=true;}assert(clock);}
+ bool clock=false;try{(void)b.claim(key,"process-C",6004,1000);}catch(const std::logic_error& e){clock=std::string(e.what()).find("clock moved backwards")!=std::string::npos;}assert(clock);}
  std::filesystem::remove_all(dir);
 }
