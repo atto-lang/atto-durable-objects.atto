@@ -26,6 +26,7 @@ file(WRITE "${CMAKE_BINARY_DIR}/mock.cpp" "int main(){return 0;}\n")
 add_executable(mock "${CMAKE_BINARY_DIR}/mock.cpp")
 foreach(name IN ITEMS
     sqlite_durable_storage_test
+    durable_workflow_replay_oracle
     durable_isolate_queues
     durable_persisted_fence_guard
     durable_tenant_fault_quarantine
@@ -72,9 +73,9 @@ verify positive "$work/positive-report" "$work/positive.log" || {
 [[ "$(cat "$work/positive-report/overall-status.txt")" == passed ]]
 [[ "$(grep -c '^PASS ' "$work/positive-report/steps.txt")" == 7 ]]
 [[ "$(grep -c '^DISCOVERED ' "$work/positive-report/steps.txt")" == 7 ]]
-[[ "$(grep -c 'TESTS=5$' "$work/positive-report/steps.txt")" == 7 ]]
+[[ "$(grep -c 'TESTS=6$' "$work/positive-report/steps.txt")" == 7 ]]
 [[ "$(grep -c '^EXACT_HEAD_NATIVE_TESTS_PASSED=' "$work/positive-report/steps.txt")" == 1 ]]
-echo 'PASS positive: all seven mock profiles executed five CTest suites'
+echo 'PASS positive: all seven mock profiles executed six CTest suites'
 # Remove one required suite but keep syntactically valid CMake source.
 sed -i 's/durable_sqlite_vfs_fault)/)/' "$repo/CMakeLists.txt"
 (
