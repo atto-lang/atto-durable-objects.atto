@@ -11,6 +11,7 @@ using namespace ores::durable::crdt_v1;
 namespace ores::durable::crdt_v1 {
 struct AuthenticatedReceiptTestAccessV1 {
  static void leave_suffix(AuthenticatedReceiptStoreV1& s){s.apply_impl("pending",1,[](int point){if(point==1)throw std::runtime_error("simulated lost anchor commit");});}
+ static I freeze(const std::string& a,const ReceiptFreezeV1& p,void(*hook)(int)){return AuthenticatedReceiptStoreV1::freeze_receipts_impl(a,"actor/i1",1,0,p,hook);}
  static I key_rotation(AuthenticatedReceiptStoreV1& s,const ReceiptKeyRotationV1& p,const AuthKeyV1& next,void(*hook)(int)=nullptr){return s.rotate_receipt_key_impl(p,next,hook);}
  static I timed_takeover(const std::string& l,const std::string& a,const AuthKeyV1& k,const TakeoverPermitV1& p,I now,void(*hook)(int)=nullptr){return AuthenticatedReceiptStoreV1::takeover_impl(l,a,"actor/i1",1,0,k,p,hook,now);}
  static I timed_rotation(const std::string& a,const SupervisorRotationV1& p,I now){return AuthenticatedReceiptStoreV1::rotate_impl(a,"actor/i1",1,0,p,nullptr,now);}
@@ -393,6 +394,31 @@ int main(){
   Base reopened(rl,ra,"actor/i1",1,0,ReceiptKeysV1{key(),next},1,token(1));assert((reopened.apply("race",1)==Pair{2,0}));assert(reopened.read().rank==2);
  }
  assert(write_first+rotate_first==16);std::cout<<"CUTOVER_RACES write_first="<<write_first<<" rotate_first="<<rotate_first<<"\n";
+ }
+ // A suspected compromised receipt key cannot promote even a correctly MACed pending suffix after freeze.
+ {
+ const auto fl=dir+"/freeze-l",fa=dir+"/freeze-a";S::provision(fl,fa,"actor/i1",1,0,key());
+ const auto make=[&](I generation){ReceiptFreezeV1 p{instance(fa),generation,fixture_window,{}};auto msg=Base::receipt_freeze_message("actor/i1",1,0,p);p.approvals={RecoveryApprovalV1{0,sign(msg,10)},RecoveryApprovalV1{1,sign(msg,11)}};return p;};
+ const auto req=make(1);const auto status=[&]{return Base::receipt_freeze_status(fa,"actor/i1",1,0,instance(fa),Base::receipt_freeze_id("actor/i1",1,0,req));};
+ auto bad=req;bad.approvals[1]=bad.approvals[0];reject([&]{Base::freeze_receipts(fa,"actor/i1",1,0,bad);},"duplicate recovery signer");
+ bad=req;bad.approvals[1].signature[0]^=1;reject([&]{Base::freeze_receipts(fa,"actor/i1",1,0,bad);},"recovery authorization denied");
+ reject([&]{Base::freeze_receipts(fa,"actor/i1",1,0,make(2));},"recovery generation fenced");
+ {S x(fl,fa,"actor/i1",1,0,key(),1);x.apply("first",1);reject([&]{AuthenticatedReceiptTestAccessV1::leave_suffix(x);},"simulated lost anchor commit");}
+ // Freeze never accesses the local database. Both commit boundaries are exercised.
+ std::filesystem::rename(fl,fl+".held");
+ for(int point=0;point<2;++point){pid_t pid=fork();assert(pid>=0);if(!pid){try{if(point==0)AuthenticatedReceiptTestAccessV1::freeze(fa,req,[](int q){if(q==0)_exit(100);});else AuthenticatedReceiptTestAccessV1::freeze(fa,req,[](int q){if(q==1)_exit(101);});_exit(98);}catch(...){_exit(99);}}int st=0;assert(waitpid(pid,&st,0)==pid&&WIFEXITED(st)&&WEXITSTATUS(st)==100+point);assert(static_cast<bool>(status())==(point==1));}
+ assert(status()==1);std::filesystem::rename(fl+".held",fl);
+ reject([&]{S x(fl,fa,"actor/i1",1,0,key(),1);},"receipt publication frozen");
+ reject([&]{S::takeover(fl,fa,"actor/i1",1,0,key(),1);},"receipt publication frozen");
+ assert(Base::emergency_recover(fa,"actor/i1",1,0,recovery(fa,1,1,1,2))==2);
+ reject([&]{S x(fl,fa,"actor/i1",1,0,key(),2);},"receipt publication frozen");
+ assert(status()==1);reject([&]{Base::freeze_receipts(fa,"actor/i1",1,0,req);},"receipt publication frozen");
+ {Db d(fa,false);Stmt q(d,"SELECT rank FROM anchor_head");assert(q.row()&&q.get(0)==1);}
+ {Db d(fl,false);Stmt q(d,"SELECT count(*) FROM receipts");assert(q.row()&&q.get(0)==2);}
+ // An already-open writer also fails after the independent freeze.
+ const auto ll=dir+"/live-freeze-l",la=dir+"/live-freeze-a";S::provision(ll,la,"actor/i1",1,0,key());S live(ll,la,"actor/i1",1,0,key(),1);
+ ReceiptFreezeV1 p{instance(la),1,fixture_window,{}};auto msg=Base::receipt_freeze_message("actor/i1",1,0,p);p.approvals={RecoveryApprovalV1{0,sign(msg,10)},RecoveryApprovalV1{1,sign(msg,11)}};
+ assert(Base::freeze_receipts(la,"actor/i1",1,0,p)==0);reject([&]{live.read();},"receipt publication frozen");reject([&]{live.apply("denied",1);},"receipt publication frozen");
  }
  // Invalid initial trust separation is rejected.
  reject([&]{Base::provision(dir+"/bad-l",dir+"/bad-a","actor/i1",1,0,key(),token(1),instance(dir+"/bad-a"),public_key(),{public_key(10),public_key(10),public_key(12)});},"duplicate recovery key");
