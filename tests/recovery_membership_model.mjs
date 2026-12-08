@@ -32,3 +32,36 @@ function checkRecoveryMembership(){
  return {status:"PASS",states,attempts,admitted,denied,retired,crashes,reserve,negativeControls:3,scope:"proposed recovery-key rotation model; reserve count arithmetic only, no native rotation implementation"};
 }
 console.log(JSON.stringify(checkRecoveryMembership()));
+
+function checkRecoveryGenerationAdmission(){
+ const assert=(x,m)=>{if(!x)throw Error(m)};
+ // Fixed domain: five recovery identities, one disjoint supervisor identity.
+ // The signature abstraction is a tuple (generation, slot, signer, domain).
+ const initial={generation:1,keys:[0,1,2],history:7};
+ const queue=[initial],seen=new Set(),key=s=>JSON.stringify(s);
+ let states=0,checks=0,accepted=0,denied=0,rotations=0,staleSurvivorChecks=0,mutantWitnesses=0;
+ const admits=(s,p)=>p.generation===s.generation&&p.domain===1&&p.slotA!==p.slotB&&s.keys[p.slotA]===p.signerA&&s.keys[p.slotB]===p.signerB;
+ for(let i=0;i<queue.length;i++){
+  const s=queue[i];if(seen.has(key(s)))continue;seen.add(key(s));states++;
+  assert(new Set(s.keys).size===3&&s.keys.every(k=>(s.history&(1<<k))!==0),"membership integrity");
+  for(let generation=1;generation<=3;generation++)for(let slotA=0;slotA<3;slotA++)for(let slotB=0;slotB<3;slotB++)for(let signerA=0;signerA<6;signerA++)for(let signerB=0;signerB<6;signerB++)for(let domain=0;domain<2;domain++){
+   const p={generation,slotA,slotB,signerA,signerB,domain};const result=admits(s,p);checks++;
+   const expected=generation===s.generation&&domain===1&&slotA!==slotB&&s.keys[slotA]===signerA&&s.keys[slotB]===signerB;
+   assert(result===expected,"admission mismatch");
+   if(result)accepted++;else denied++;
+  }
+  for(let slot=0;slot<3;slot++)for(let replacement=0;replacement<5;replacement++){
+   if(s.history&(1<<replacement))continue;
+   const n={generation:s.generation+1,keys:s.keys.map((k,j)=>j===slot?replacement:k),history:s.history|(1<<replacement)};
+   const survivors=[0,1,2].filter(x=>x!==slot);
+   const stale={generation:s.generation,slotA:survivors[0],slotB:survivors[1],signerA:s.keys[survivors[0]],signerB:s.keys[survivors[1]],domain:1};
+   assert(admits(s,stale)&&!admits(n,stale),"stale surviving quorum accepted");
+   assert(admits(n,{...stale,generation:n.generation}),"fresh surviving quorum denied");staleSurvivorChecks++;
+   const mutant=(st,p)=>admits(st,{...p,generation:st.generation});
+   assert(mutant(n,stale),"missing generation guard witness");mutantWitnesses++;
+   rotations++;if(!seen.has(key(n)))queue.push(n);
+  }
+ }
+ return {status:"PASS",states,checks,accepted,denied,rotations,staleSurvivorChecks,mutantWitnesses,scope:"symbolic signature and generation admission; fixed finite identities and atomic anchor"};
+}
+console.log(JSON.stringify(checkRecoveryGenerationAdmission()));
