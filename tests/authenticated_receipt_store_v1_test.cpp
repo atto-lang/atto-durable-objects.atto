@@ -269,6 +269,31 @@ int main(){
  reject([&]{Base::rotate_recovery(ma,"actor/i1",1,0,membership(ma,2,1,10,0,1,13,11));},"recovery key reused");
  assert(Base::emergency_recover(ma,"actor/i1",1,0,member_fresh)==2);
  {S next(ml,ma,"actor/i1",1,0,key(),2);assert(next.read().rank==0);}
+ // Durable administrative results survive subsequent authority changes.
+ {
+ const auto al=dir+"/admin-l",aa=dir+"/admin-a";S::provision(al,aa,"actor/i1",1,0,key());
+ const auto status=[&](const auto& req){return Base::admin_status(aa,"actor/i1",1,0,instance(aa),Base::admin_id("actor/i1",1,0,req));};
+ const auto sr=rotation(aa,1,0,1);
+ for(int point=0;point<2;++point){pid_t p=fork();assert(p>=0);if(!p){try{AuthenticatedReceiptTestAccessV1::rotate_crash(aa,sr,point);_exit(98);}catch(...){_exit(99);}}int st=0;assert(waitpid(p,&st,0)==p&&WIFEXITED(st)&&WEXITSTATUS(st)==50+point);assert(static_cast<bool>(status(sr))==(point==1));}
+ const auto tr=permit(aa,"actor/i1",1,0,1,token(2),1,2);assert(!status(tr));assert(Base::takeover(al,aa,"actor/i1",1,0,key(),tr)==2);
+ const auto rr=membership(aa,1,0,13);
+ for(int point=0;point<2;++point){pid_t p=fork();assert(p>=0);if(!p){try{AuthenticatedReceiptTestAccessV1::membership_crash(aa,rr,point);_exit(98);}catch(...){_exit(99);}}int st=0;assert(waitpid(p,&st,0)==p&&WIFEXITED(st)&&WEXITSTATUS(st)==70+point);assert(static_cast<bool>(status(rr))==(point==1));}
+ auto er2=recovery(aa,2,2,2,3,1,2);er2.recovery_generation=2;auto em=Base::recovery_message("actor/i1",1,0,er2);er2.next_signature=sign(em,2);er2.approvals={RecoveryApprovalV1{1,sign(em,11)},RecoveryApprovalV1{2,sign(em,12)}};
+ for(int point=0;point<2;++point){pid_t p=fork();assert(p>=0);if(!p){try{AuthenticatedReceiptTestAccessV1::recovery_crash(aa,er2,point);_exit(98);}catch(...){_exit(99);}}int st=0;assert(waitpid(p,&st,0)==p&&WIFEXITED(st)&&WEXITSTATUS(st)==60+point);assert(static_cast<bool>(status(er2))==(point==1));}
+ const auto a1=status(sr),a2=status(tr),a3=status(rr),a4=status(er2);assert(a1&&a2&&a3&&a4);
+ assert(a1->kind==2&&a1->result==2&&a1->epoch==1&&a1->recovery_generation==1);
+ assert(a2->kind==1&&a2->result==2&&a2->supervisor_generation==2&&a2->recovery_generation==1);
+ assert(a3->kind==4&&a3->result==2&&a3->epoch==2&&a3->supervisor_generation==2);
+ assert(a4->kind==3&&a4->result==3&&a4->epoch==3&&a4->supervisor_generation==3&&a4->recovery_generation==2);
+ auto changed=sr;changed.current_signature[0]^=1;assert(!status(changed));
+ auto changed_tr=tr;changed_tr.next_digest=Base::capability_digest(token(4));assert(!status(changed_tr));
+ reject([&]{Base::rotate_supervisor(aa,"actor/i1",1,0,sr);},"supervisor generation fenced");assert(status(sr)->result==2);
+ reject([&]{Base::admin_status(aa,"actor/i1",1,0,instance(qa),Base::admin_id("actor/i1",1,0,sr));},"wrong anchor instance");
+ reject([&]{Base::admin_status(aa,"actor/i2",1,0,instance(aa),Base::admin_id("actor/i1",1,0,sr));},"identity mismatch");
+ reject([&]{Base::admin_status(aa,"actor/i1",1,0,instance(aa),"bad");},"invalid admin receipt id");
+ {Db d(aa,false);Stmt q(d,"SELECT count(*) FROM admin_receipts");assert(q.row()&&q.get(0)==4);}
+ {Db d(aa,false);d.exec("UPDATE admin_receipts SET epoch=99 WHERE kind=2");}reject([&]{(void)status(sr);},"future admin receipt");
+ }
  // Invalid initial trust separation is rejected.
  reject([&]{Base::provision(dir+"/bad-l",dir+"/bad-a","actor/i1",1,0,key(),token(1),instance(dir+"/bad-a"),public_key(),{public_key(10),public_key(10),public_key(12)});},"duplicate recovery key");
  reject([&]{Base::provision(dir+"/bad2-l",dir+"/bad2-a","actor/i1",1,0,key(),token(1),instance(dir+"/bad2-a"),public_key(),{public_key(0),public_key(11),public_key(12)});},"invalid recovery key");

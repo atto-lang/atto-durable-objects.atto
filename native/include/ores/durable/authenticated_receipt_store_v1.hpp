@@ -8,6 +8,7 @@
 #include <vector>
 #include <limits>
 #include <memory>
+#include <optional>
 
 namespace ores::durable::crdt_v1 {
 using AuthKeyV1=std::array<unsigned char,32>;
@@ -22,6 +23,7 @@ struct EmergencyRecoveryV1 { std::string instance; I expected_generation,expecte
 struct RecoveryRotationV1 { std::string instance; I expected_generation,slot; SupervisorPublicV1 next_key; SupervisorSignatureV1 next_signature; std::array<RecoveryApprovalV1,2> approvals; };
 struct SupervisorStateV1 { I generation; SupervisorPublicV1 public_key; };
 struct AuthHeadV1 { I rank; Pair pair; std::string mac; };
+struct AdminReceiptV1 { I kind,result,epoch,supervisor_generation,recovery_generation; };
 class AuthenticatedReceiptStoreV1 {
  std::mutex mu;
  Db anchor,local;
@@ -63,7 +65,15 @@ class AuthenticatedReceiptStoreV1 {
   label(s);require(c>0&&(w==0||w==1)&&p.expected_generation>0&&p.slot>=0&&p.slot<3&&hex64(p.instance)&&nonzero(p.next_key),"invalid recovery rotation permit");
   std::string msg;field(msg,"atto.crdt.recovery.rotation.ed25519.v1");field(msg,s);u64(msg,c);u64(msg,w);field(msg,p.instance);u64(msg,p.expected_generation);u64(msg,p.slot);field(msg,key_bytes(p.next_key));return msg;
  }
+ // Exact signed-request digest, not a reusable authorization token.
+ static std::string admin_id(const std::string& s,I c,I w,const TakeoverPermitV1& p){auto msg=permit_message(s,c,w,p);append_signature(msg,p.signature);return admin_digest(msg);}
+ static std::string admin_id(const std::string& s,I c,I w,const SupervisorRotationV1& p){auto msg=rotation_message(s,c,w,p);append_signature(msg,p.current_signature);append_signature(msg,p.next_signature);return admin_digest(msg);}
+ static std::string admin_id(const std::string& s,I c,I w,const EmergencyRecoveryV1& p){auto msg=recovery_message(s,c,w,p);append_signature(msg,p.next_signature);append_approvals(msg,p.approvals);return admin_digest(msg);}
+ static std::string admin_id(const std::string& s,I c,I w,const RecoveryRotationV1& p){auto msg=recovery_rotation_message(s,c,w,p);append_signature(msg,p.next_signature);append_approvals(msg,p.approvals);return admin_digest(msg);}
  private:
+ static void append_signature(std::string& msg,const SupervisorSignatureV1& sig){field(msg,std::string(reinterpret_cast<const char*>(sig.data()),sig.size()));}
+ static void append_approvals(std::string& msg,const std::array<RecoveryApprovalV1,2>& approvals){for(const auto& a:approvals){u64(msg,static_cast<std::uint64_t>(a.slot));append_signature(msg,a.signature);}}
+ static std::string admin_digest(const std::string& msg){std::string bytes;field(bytes,"atto.crdt.admin.receipt.v1");field(bytes,msg);std::array<unsigned char,32> out{};unsigned int n=0;require(EVP_Digest(bytes.data(),bytes.size(),out.data(),&n,EVP_sha256(),nullptr)==1&&n==out.size(),"admin digest failed");return hex(out.data(),out.size());}
  static std::string key_bytes(const SupervisorPublicV1& pub){return std::string(reinterpret_cast<const char*>(pub.data()),pub.size());}
  static SupervisorPublicV1 decode_key(const std::string& bytes){SupervisorPublicV1 pub{};require(bytes.size()==pub.size(),"invalid supervisor key");std::copy(bytes.begin(),bytes.end(),pub.begin());require(nonzero(pub),"invalid supervisor key");return pub;}
  static void verify_signature(const SupervisorPublicV1& pubkey,const std::string& msg,const SupervisorSignatureV1& sig,const char* failure){
@@ -82,6 +92,13 @@ class AuthenticatedReceiptStoreV1 {
   verify_signature(state.public_key,permit_message(scope,config,writer,p),p.signature,"takeover authorization denied");
  }
  static I scalar(Db& db,const char* sql){Stmt q(db,sql);require(q.row(),"missing scalar");return q.get(0);}
+ // Each accepted administrative operation consumes at least one previously unused credential.
+ static void record_admin(Db& db,const std::string& id,I kind,I result){
+  require(scalar(db,"SELECT count(*) FROM admin_receipts")<3*cap,"admin receipt quota");
+  const auto e=scalar(db,"SELECT epoch FROM anchor_head WHERE singleton=1"),g=scalar(db,"SELECT key_generation FROM authority WHERE singleton=1"),r=scalar(db,"SELECT recovery_generation FROM authority WHERE singleton=1");
+  require(e>0&&g>0&&r>0&&kind>=1&&kind<=4&&result==(kind==2?g:kind==4?r:e),"invalid admin receipt");
+  Stmt q(db,"INSERT INTO admin_receipts VALUES(?,?,?,?,?,?)");q.str(1,id);q.num(2,kind);q.num(3,result);q.num(4,e);q.num(5,g);q.num(6,r);q.done();
+ }
  static void durability(Db& db){db.exec("PRAGMA journal_mode=WAL");{Stmt q(db,"PRAGMA journal_mode");require(q.row()&&q.text(0)=="wal","WAL required");}db.exec("PRAGMA synchronous=FULL");require(scalar(db,"PRAGMA synchronous")==2,"FULL required");}
  static void identity(Db& db,const std::string& s,I c,I w){Stmt q(db,"SELECT scope,config,writer FROM identity WHERE singleton=1");require(q.row()&&q.text(0)==s&&q.get(1)==c&&q.get(2)==w,"identity mismatch");require(scalar(db,"SELECT count(*) FROM identity")==1,"identity inventory");}
  static void create_identity(Db& db,const std::string& s,I c,I w){db.exec("CREATE TABLE identity(singleton INTEGER PRIMARY KEY CHECK(singleton=1),scope TEXT NOT NULL,config INTEGER NOT NULL,writer INTEGER NOT NULL)");Stmt q(db,"INSERT INTO identity VALUES(1,?,?,?)");q.str(1,s);q.num(2,c);q.num(3,w);q.done();}
@@ -123,6 +140,7 @@ class AuthenticatedReceiptStoreV1 {
    for(std::size_t i=0;i<recovery.size();++i){Stmt q(anchor,"INSERT INTO recovery_keys VALUES(?,?)");q.num(1,static_cast<I>(i));q.str(2,key_bytes(recovery[i]));q.done();Stmt h(anchor,"INSERT INTO used_recovery_keys VALUES(?)");h.str(1,key_bytes(recovery[i]));h.done();}
    {Stmt q(anchor,"INSERT INTO used_supervisor_keys VALUES(?)");q.str(1,key_bytes(supervisor));q.done();}
    {Stmt q(anchor,"INSERT INTO used_capabilities VALUES(?)");q.str(1,digest);q.done();}
+   anchor.exec("CREATE TABLE admin_receipts(id TEXT PRIMARY KEY NOT NULL,kind INTEGER NOT NULL,result INTEGER NOT NULL,epoch INTEGER NOT NULL,supervisor_generation INTEGER NOT NULL,recovery_generation INTEGER NOT NULL) WITHOUT ROWID");
    local.exec("CREATE TABLE receipts(rank INTEGER PRIMARY KEY,id TEXT UNIQUE NOT NULL,delta INTEGER NOT NULL,p INTEGER NOT NULL,n INTEGER NOT NULL,mac TEXT NOT NULL)");
    {Stmt q(anchor,"INSERT INTO anchor_head VALUES(1,0,0,0,?,1)");q.str(1,genesis());q.done();}l.commit();a.commit();
   }
@@ -136,6 +154,17 @@ class AuthenticatedReceiptStoreV1 {
  // rotations already occurred this does not establish the historical outcome.
  static SupervisorStateV1 supervisor_status(const std::string& ap,const std::string& s,I c,I w,const std::string& instance){
   Db db(ap,false);durability(db);Tx tx(db);identity(db,s,c,w);auto state=supervisor_state(db,instance);tx.commit();return state;
+ }
+ // Trusted administrative observation only; caller must authenticate the operator.
+ // Missing means no retained successful receipt, not proof against a future commit.
+ static std::optional<AdminReceiptV1> admin_status(const std::string& ap,const std::string& s,I c,I w,const std::string& instance,const std::string& id){
+  require(hex64(id),"invalid admin receipt id");Db db(ap,false);durability(db);Tx tx(db);identity(db,s,c,w);(void)supervisor_state(db,instance);
+  std::optional<AdminReceiptV1> out;
+  {Stmt q(db,"SELECT kind,result,epoch,supervisor_generation,recovery_generation FROM admin_receipts WHERE id=?");q.str(1,id);if(q.row()){
+    AdminReceiptV1 r{q.get(0),q.get(1),q.get(2),q.get(3),q.get(4)};
+    require(r.kind>=1&&r.kind<=4&&r.epoch>0&&r.supervisor_generation>0&&r.recovery_generation>0&&r.result==(r.kind==2?r.supervisor_generation:r.kind==4?r.recovery_generation:r.epoch),"invalid admin receipt");
+    require(r.epoch<=scalar(db,"SELECT epoch FROM anchor_head WHERE singleton=1")&&r.supervisor_generation<=scalar(db,"SELECT key_generation FROM authority WHERE singleton=1")&&r.recovery_generation<=scalar(db,"SELECT recovery_generation FROM authority WHERE singleton=1"),"future admin receipt");out=r;
+  }}tx.commit();return out;
  }
  // Rotation is anchor-only, so local log failure cannot prevent retirement of
  // a cooperating signing key. Both old and new sign the exact canonical permit.
@@ -155,6 +184,7 @@ class AuthenticatedReceiptStoreV1 {
   {Stmt q(db,"SELECT 1 FROM used_supervisor_keys WHERE pubkey=?");q.str(1,bytes);require(!q.row(),"supervisor key reused");}
   {Stmt q(db,"INSERT INTO used_supervisor_keys VALUES(?)");q.str(1,bytes);q.done();}
   {Stmt q(db,"UPDATE authority SET supervisor=?,key_generation=? WHERE singleton=1 AND key_generation=? AND supervisor=?");q.str(1,bytes);q.num(2,state.generation+1);q.num(3,state.generation);q.str(4,key_bytes(state.public_key));q.done();require(sqlite3_changes(db.db)==1,"supervisor rotation CAS failed");}
+  record_admin(db,admin_id(s,c,w,p),2,state.generation+1);
   if(hook)hook(0);
   tx.commit();if(hook)hook(1);return state.generation+1;
  }
@@ -177,6 +207,7 @@ class AuthenticatedReceiptStoreV1 {
   {Stmt q(db,"INSERT INTO used_recovery_keys VALUES(?)");q.str(1,bytes);q.done();}
   {Stmt q(db,"UPDATE recovery_keys SET pubkey=? WHERE slot=?");q.str(1,bytes);q.num(2,p.slot);q.done();require(sqlite3_changes(db.db)==1,"recovery key update failed");}
   {Stmt q(db,"UPDATE authority SET recovery_generation=? WHERE singleton=1 AND recovery_generation=?");q.num(1,generation+1);q.num(2,generation);q.done();require(sqlite3_changes(db.db)==1,"recovery generation CAS failed");}
+  record_admin(db,admin_id(s,c,w,p),4,generation+1);
   if(hook)hook(0);
   tx.commit();if(hook)hook(1);return generation+1;
  }
@@ -204,6 +235,7 @@ class AuthenticatedReceiptStoreV1 {
   {Stmt q(db,"INSERT INTO used_capabilities VALUES(?)");q.str(1,p.next_digest);q.done();}
   {Stmt q(db,"UPDATE authority SET supervisor=?,key_generation=?,capability=? WHERE singleton=1 AND key_generation=? AND supervisor=?");q.str(1,bytes);q.num(2,state.generation+1);q.str(3,p.next_digest);q.num(4,state.generation);q.str(5,key_bytes(state.public_key));q.done();require(sqlite3_changes(db.db)==1,"emergency supervisor CAS failed");}
   {Stmt q(db,"UPDATE anchor_head SET epoch=? WHERE singleton=1 AND epoch=?");q.num(1,epoch+1);q.num(2,epoch);q.done();require(sqlite3_changes(db.db)==1,"emergency writer CAS failed");}
+  record_admin(db,admin_id(s,c,w,p),3,epoch+1);
   if(hook)hook(0);
   tx.commit();if(hook)hook(1);return epoch+1;
  }
@@ -224,6 +256,7 @@ class AuthenticatedReceiptStoreV1 {
   l.commit();x.publish(before,h);
   Stmt q(x.anchor,"UPDATE anchor_head SET epoch=? WHERE singleton=1 AND epoch=?");
   q.num(1,expected_epoch+1);q.num(2,expected_epoch);q.done();require(sqlite3_changes(x.anchor.db)==1,"writer epoch CAS failed");
+  record_admin(x.anchor,admin_id(s,c,w,permit),1,expected_epoch+1);
   a.commit();return expected_epoch+1;
  }
  ~AuthenticatedReceiptStoreV1(){OPENSSL_cleanse(key.data(),key.size());OPENSSL_cleanse(capability.data(),capability.size());}
