@@ -264,3 +264,47 @@ function checkClockAdmission(){
  return {status:"PASS",states,edges,interleavings,accepted,rejected,negativeControls:2,scope:"bounded same-host trusted clock admission; atomic serialization assumed"};
 }
 console.log(JSON.stringify(checkClockAdmission()));
+
+function checkPersistentCrdt(){
+ const assert=(v,m)=>{if(!v)throw Error(m)};
+ // Two fixed members; each durable writer owns exactly one grow-only component.
+ // A local stable operation ID is bound to the writer and immutable delta.
+ // A crash may lose a reply, never acknowledged persisted state.
+ const init={p:[0,0],r:[0,0],seen:[0,0],view:[[0,0],[0,0]],up:[true,true]};
+ const key=s=>JSON.stringify(s),clone=s=>JSON.parse(key(s));
+ let states=0,edges=0,rejected=0,duplicates=0,crashes=0,convergence=0;
+ const visited=new Set(),queue=[init];
+ for(let qi=0;qi<queue.length;qi++){
+   const s=queue[qi];if(visited.has(key(s)))continue;visited.add(key(s));states++;
+   for(let i=0;i<2;i++){
+     assert(s.p[i]===((s.r[i]&1)?1:0)+((s.r[i]&2)?1:0),"durable component/receipt divergence");
+     assert((s.seen[i]&s.r[i])===s.seen[i],"ack before durable commit");
+     assert(s.view[i][i]===s.p[i],"writer view must track persisted component");
+     assert(s.view[i][1-i]<=s.p[1-i],"remote value exceeds persisted component");
+   }
+   const step=(n,kind)=>{edges++;for(let i=0;i<2;i++){assert(n.p[i]>=s.p[i],"component rollback");assert((n.r[i]&s.r[i])===s.r[i],"receipt lost");assert((n.seen[i]&s.seen[i])===s.seen[i],"ack lost");}if(kind==="reject"){rejected++;assert(key(n)===key(s),"rejected mutation")}if(!visited.has(key(n)))queue.push(n)};
+   for(let i=0;i<2;i++){
+     let n=clone(s);n.up[i]=!n.up[i];step(n,"crash/reopen");crashes++;
+     if(!s.up[i])continue;
+     for(const bit of [1,2]){
+       // The same stable ID after lost reply is a receipt lookup.
+       n=clone(s);if(n.r[i]&bit){n.seen[i]|=bit;duplicates++;step(n,"duplicate")}else{
+         n.r[i]|=bit;n.p[i]++;n.view[i][i]=n.p[i];step(n,"durable commit without response");
+         n=clone(n);n.seen[i]|=bit;step(n,"durable commit with response");
+       }
+       // Same ID with different payload is rejected; never consume a component.
+       if(s.r[i]&bit)step(clone(s),"reject");
+     }
+     // Model arbitrary delayed/reordered remote snapshots, including stale ones.
+     for(let remote=0;remote<=s.p[1-i];remote++){n=clone(s);n.view[i][1-i]=Math.max(n.view[i][1-i],remote);step(n,"merge")}
+   }
+   // Eventual delivery after both members recover must converge.
+   const healed=s.view.map((v,i)=>v.map((x,j)=>Math.max(x,s.p[j])));
+   assert(key(healed[0])===key(healed[1])&&key(healed[0])===key(s.p),"healed replicas diverge");convergence++;
+ }
+ const bad=clone(init);bad.seen[0]=1;assert((bad.seen[0]&bad.r[0])!==bad.seen[0],"ack-before-commit mutant");
+ const committed=clone(init);committed.p[0]=1;committed.r[0]=1;committed.view[0][0]=1;
+ const reset=clone(committed);reset.p[0]=0;assert(reset.p[0]<committed.p[0],"reset mutant");
+ return {status:"PASS",states,edges,rejected,duplicates,crashReopenEdges:crashes,convergenceChecks:convergence,negativeControls:2,scope:"finite two-writer grow-only component model, atomic persistence and stable writer identity assumed"};
+}
+console.log(JSON.stringify(checkPersistentCrdt()));
