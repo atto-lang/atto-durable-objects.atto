@@ -132,7 +132,17 @@ int main(int argc, char** argv) {
             while (waited == -1 && errno == EINTR);
             assert(waited == child && WIFEXITED(status) && WEXITSTATUS(status) == 42);
             TenantRuntime recovered(child_root, config);
-            auto tenant = recovered.open_tenant("tenant-A");
+            // An unclean process exit leaves a durable incident marker.
+            // Ordinary admission must fail; only the trusted supervisor
+            // may recover the abandoned claim and advance its fence.
+            bool incident_refused = false;
+            try { (void)recovered.open_tenant("tenant-A"); }
+            catch (const std::logic_error& e) {
+                incident_refused = std::string(e.what()) ==
+                    "persistent incident requires supervised recovery";
+            }
+            assert(incident_refused);
+            auto tenant = recovered.recover_tenant("tenant-A");
             assert(recovered.pending(tenant, "lock-1") == 1);
             auto lease = recovered.try_claim(tenant, "lock-1");
             assert(lease && lease->payload() == "recover" && lease->fence() > 1);
