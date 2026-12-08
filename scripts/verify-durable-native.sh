@@ -44,6 +44,7 @@ trap finish EXIT
 # CTest may otherwise return success even when a build registers zero tests.
 expected_tests=(
   sqlite_durable_storage_test
+    durable_workflow_replay_oracle
   durable_isolate_queues
   durable_persisted_fence_guard
   durable_tenant_fault_quarantine
