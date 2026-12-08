@@ -1,0 +1,222 @@
+{
+  "version": 1,
+  "qualification": "NOT_EXECUTED",
+  "backends": [
+    "java",
+    "rs",
+    "llvm",
+    "cranelift",
+    "net",
+    "wasm",
+    "js",
+    "forge",
+    "wasmtime"
+  ],
+  "scenarios": [
+    {
+      "id": "DS30",
+      "name": "stale live process",
+      "actions": [
+        "provision epoch 1",
+        "writer 1 commits op A",
+        "supervisor CAS 1 -> 2",
+        "old handle read",
+        "old handle apply B",
+        "old handle retry A",
+        "writer 2 retry A"
+      ],
+      "expect": [
+        "old handle read/write/retry rejected as fenced",
+        "writer 2 returns original receipt A",
+        "rank remains 1"
+      ]
+    },
+    {
+      "id": "DS31",
+      "name": "competing supervisor requests",
+      "actions": [
+        "provision epoch 1",
+        "two concurrent authorized CAS requests with expected epoch 1"
+      ],
+      "expect": [
+        "one success returning epoch 2",
+        "one fenced rejection",
+        "final epoch 2"
+      ]
+    },
+    {
+      "id": "DS32",
+      "name": "recover unanchored suffix on takeover",
+      "actions": [
+        "provision epoch 1",
+        "commit A locally",
+        "crash before anchor commit",
+        "supervisor CAS 1 -> 2",
+        "writer 2 retry A"
+      ],
+      "expect": [
+        "anchor includes A before transfer acknowledged",
+        "original receipt returned",
+        "rank remains 1"
+      ]
+    },
+    {
+      "id": "DS33",
+      "name": "reject corrupt or exhausted authority",
+      "actions": [
+        "attempt takeover with obsolete local backup",
+        "attempt takeover at maximum epoch"
+      ],
+      "expect": [
+        "backup rejected before epoch advances",
+        "epoch exhaustion rejected without wrap",
+        "anchor head unchanged"
+      ]
+    },
+    {
+      "id": "DS34",
+      "name": "supervisor permit signature and scope",
+      "actions": [
+        "provision trusted supervisor key",
+        "attempt forged signature",
+        "alter signed capability digest",
+        "submit permit for another scope or anchor",
+        "submit valid permit"
+      ],
+      "expect": [
+        "all invalid permits rejected without epoch change",
+        "valid transfer advances epoch"
+      ]
+    },
+    {
+      "id": "DS35",
+      "name": "generation-specific writer credentials",
+      "actions": [
+        "transfer writer epoch 1 to 2 with fresh capability",
+        "old holder guesses epoch 2",
+        "try retired capability",
+        "admit new capability"
+      ],
+      "expect": [
+        "old credential denied even at current epoch",
+        "replacement credential accepted"
+      ]
+    },
+    {
+      "id": "DS36",
+      "name": "permit replay and capability reuse",
+      "actions": [
+        "apply valid signed permit",
+        "replay permit",
+        "sign subsequent transfer to previously used capability"
+      ],
+      "expect": [
+        "replay rejected as fenced",
+        "reuse rejected",
+        "anchor unchanged"
+      ]
+    },
+    {
+      "id": "DS37",
+      "name": "supervisor key rotation and retirement",
+      "actions": [
+        "provision generation 1",
+        "sign pending takeover with key 1",
+        "rotate using current signature and replacement proof",
+        "submit pending permit and relabeled permit",
+        "submit valid generation 2 takeover"
+      ],
+      "expect": [
+        "old permits denied even before writer epoch changes",
+        "new key can authorize takeover",
+        "existing writer remains admitted until takeover"
+      ]
+    },
+    {
+      "id": "DS38",
+      "name": "rotation crash and reconciliation",
+      "actions": [
+        "crash before anchor commit",
+        "observe current supervisor state",
+        "crash after anchor commit before response",
+        "observe current supervisor state",
+        "replay rotation"
+      ],
+      "expect": [
+        "precommit crash retains old key",
+        "postcommit crash retains new key",
+        "replay denied by generation CAS"
+      ]
+    },
+    {
+      "id": "DS39",
+      "name": "rotation contention and proof validation",
+      "actions": [
+        "submit wrong signature, wrong replacement proof, foreign instance, retired key",
+        "race two valid rotations",
+        "race rotation against takeover",
+        "attempt generation overflow"
+      ],
+      "expect": [
+        "invalid requests denied",
+        "exactly one rotation per generation",
+        "retired key cannot authorize takeover after rotation linearizes",
+        "overflow rejected"
+      ]
+    },
+    {
+      "id": "DS40",
+      "name": "independent emergency recovery quorum",
+      "actions": [
+        "provision three distinct offline recovery public keys",
+        "submit two distinct signatures and new supervisor proof",
+        "submit duplicate slot, wrong signature, wrong scope and replacement proof",
+        "try to assign recovery key as ordinary supervisor"
+      ],
+      "expect": [
+        "two of three distinct keys authorize recovery",
+        "invalid permits denied",
+        "recovery and supervisor keys remain disjoint"
+      ]
+    },
+    {
+      "id": "DS41",
+      "name": "atomic emergency fence with unavailable receipt log",
+      "actions": [
+        "commit unanchored local receipt then remove local database from service",
+        "exit before emergency anchor commit",
+        "exit after emergency anchor commit",
+        "restore local database and retry old and new writer"
+      ],
+      "expect": [
+        "both generations unchanged before commit",
+        "both advanced after commit, old credentials denied",
+        "replacement verifies existing prefix and recovers authentic suffix"
+      ]
+    },
+    {
+      "id": "DS42",
+      "name": "recovery races and bounded credential reserve",
+      "actions": [
+        "race two independently signed emergency requests",
+        "fill ordinary credential history to its reserved limit",
+        "attempt ordinary rotation and takeover",
+        "attempt emergency recovery twice at quota"
+      ],
+      "expect": [
+        "one atomic winner",
+        "ordinary callers cannot consume final emergency slot",
+        "final recovery succeeds, further recovery fails closed"
+      ]
+    }
+  ],
+  "receipt_requirements": [
+    "exact source and binary identity",
+    "provider identity",
+    "actual guest process identity",
+    "ordered operation and takeover events",
+    "durable anchor before and after",
+    "negative error classification"
+  ],
+  "limitations": "Host fixture and model only; no compiler guest execution or production trust-domain independence."
+}

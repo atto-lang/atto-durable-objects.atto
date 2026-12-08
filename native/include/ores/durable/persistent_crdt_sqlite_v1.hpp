@@ -16,8 +16,8 @@ struct Image { std::string scope; I config,writer; Pair value; };
 inline void require(bool ok,const char* msg){if(!ok)throw std::runtime_error(msg);}
 struct Db {
  sqlite3* db=nullptr;
- explicit Db(const std::string& path){
-  int rc=sqlite3_open_v2(path.c_str(),&db,SQLITE_OPEN_READWRITE|SQLITE_OPEN_CREATE|SQLITE_OPEN_FULLMUTEX,nullptr);
+ explicit Db(const std::string& path,bool create=true){
+  int rc=sqlite3_open_v2(path.c_str(),&db,SQLITE_OPEN_READWRITE|(create?SQLITE_OPEN_CREATE:0)|SQLITE_OPEN_FULLMUTEX,nullptr);
   if(rc!=SQLITE_OK){if(db)sqlite3_close(db);throw std::runtime_error("open");}
   sqlite3_busy_timeout(db,5000);
  }
