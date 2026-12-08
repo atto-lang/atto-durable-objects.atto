@@ -25,7 +25,7 @@ jobs:
         with:
           node-version: '22.16.0'
           check-latest: false
-      - name: Execute exact-head host reference with eighteen named tests
+      - name: Execute exact-head host reference with twenty-three named tests
         env:
           EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
@@ -35,6 +35,6 @@ jobs:
           git hash-object tests/event_journal_sqlite_reference_v1.mjs
           node --version
           node --test tests/event_journal_sqlite_reference_v1.mjs | tee /tmp/journal-tests.log
-          grep -Fx '# tests 18' /tmp/journal-tests.log
-          grep -Fx '# pass 18' /tmp/journal-tests.log
+          grep -Fx '# tests 23' /tmp/journal-tests.log
+          grep -Fx '# pass 23' /tmp/journal-tests.log
           grep -Fx '# fail 0' /tmp/journal-tests.log
