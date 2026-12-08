@@ -4,12 +4,14 @@ on:
     paths:
       - 'tests/distributed_state_migration_model_v1.mjs'
       - 'tests/persistent_crdt_sqlite_v1.cpp'
+      - 'native/include/ores/durable/persistent_crdt_sqlite_v1.hpp'
       - '.github/workflows/distributed-state-reference-v1.yml'
       - 'docs/proposals/distributed-state-v0.md'
   push:
     paths:
       - 'tests/distributed_state_migration_model_v1.mjs'
       - 'tests/persistent_crdt_sqlite_v1.cpp'
+      - 'native/include/ores/durable/persistent_crdt_sqlite_v1.hpp'
       - '.github/workflows/distributed-state-reference-v1.yml'
   workflow_dispatch:
 permissions:
@@ -49,9 +51,11 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
-          path=tests/persistent_crdt_sqlite_v1.cpp
-          test "$(git hash-object --no-filters "$path")" = "$(git rev-parse "HEAD:$path")"
-          git ls-tree HEAD "$path"
+          for path in tests/persistent_crdt_sqlite_v1.cpp native/include/ores/durable/persistent_crdt_sqlite_v1.hpp; do
+            test -f "$path" && test ! -L "$path"
+            test "$(git hash-object --no-filters "$path")" = "$(git rev-parse "HEAD:$path")"
+            git ls-tree HEAD "$path"
+          done
       - name: Compile and execute process recovery with sanitizers
         env:
           CXX: ${{ matrix.compiler }}
@@ -62,6 +66,6 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libsqlite3-dev
           "$CXX" --version
-          "$CXX" -std=c++17 -Wall -Wextra -Wpedantic -Werror -UNDEBUG -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -no-pie tests/persistent_crdt_sqlite_v1.cpp -lsqlite3 -o "$RUNNER_TEMP/persistent-crdt"
+          "$CXX" -std=c++17 -Wall -Wextra -Wpedantic -Werror -UNDEBUG -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -no-pie -pthread -Inative/include tests/persistent_crdt_sqlite_v1.cpp -lsqlite3 -o "$RUNNER_TEMP/persistent-crdt"
           timeout 60 "$RUNNER_TEMP/persistent-crdt"
           echo "PERSISTENT_CRDT_HOST_PASS=$(git rev-parse HEAD)"
