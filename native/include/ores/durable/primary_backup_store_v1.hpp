@@ -48,7 +48,7 @@ public:
  }
  PrimaryBackupTokenV1 claim(const PrimaryBackupKeyV1&k,std::string_view owner,std::int64_t now,std::int64_t lease){
   std::lock_guard<std::mutex> guard(mu_);
-  key(k);label(owner);time_bounds(now,lease);Tx tx(*this);clock(now);
+  key(k);label(owner);time_bounds(now,lease);observe_clock(now);Tx tx(*this);clock(now);
   std::int64_t epoch=0,until=0;std::string old;
   {Stmt q(db_,"SELECT epoch,owner,lease_until_ms FROM pb_actor_v1 WHERE tenant=? AND space=? AND actor_type=? AND id=?");bind(q,k);if(q.step()!=SQLITE_ROW)throw std::logic_error("unknown actor");epoch=q.num(0);old=q.str(1);until=q.num(2);}
   if(until>now&&old!=owner)throw PrimaryBackupLeaseBusyV1();
@@ -58,7 +58,7 @@ public:
  }
  PrimaryBackupTokenV1 renew(const PrimaryBackupTokenV1&t,std::int64_t now,std::int64_t lease){
   std::lock_guard<std::mutex> guard(mu_);
-  token(t);time_bounds(now,lease);Tx tx(*this);clock(now);
+  token(t);time_bounds(now,lease);observe_clock(now);Tx tx(*this);clock(now);
   Stmt u(db_,"UPDATE pb_actor_v1 SET lease_until_ms=? WHERE tenant=? AND space=? AND actor_type=? AND id=? AND epoch=? AND owner=? AND lease_until_ms>? AND epoch>0");
   u.i64(1,now+lease);bind(u,t.key,2);u.i64(6,t.epoch);u.text(7,t.owner);u.i64(8,now);u.done();if(sqlite3_changes(db_)!=1)throw PrimaryBackupStaleV1();
   tx.commit();auto r=t;r.lease_until_ms=now+lease;return r;
@@ -66,7 +66,7 @@ public:
  PrimaryBackupCommitV1 commit(const PrimaryBackupTokenV1&t,std::int64_t now,std::int64_t expected,std::string_view op,std::string_view command,std::string_view schema,std::string_view state,std::string_view event,std::string_view reply){
   std::lock_guard<std::mutex> guard(mu_);
   token(t);label(op);label(schema);if(now<0||expected<0)throw std::invalid_argument("invalid time/revision");bound(command,max_command);bound(state,max_state);bound(event,max_event);bound(reply,max_reply);
-  Tx tx(*this);clock(now);std::int64_t epoch=0,rev=0,until=0;std::string owner,current_schema;
+  observe_clock(now);Tx tx(*this);clock(now);std::int64_t epoch=0,rev=0,until=0;std::string owner,current_schema;
   {Stmt q(db_,"SELECT epoch,revision,owner,lease_until_ms,schema_fp FROM pb_actor_v1 WHERE tenant=? AND space=? AND actor_type=? AND id=?");bind(q,t.key);if(q.step()!=SQLITE_ROW)throw std::logic_error("unknown actor");epoch=q.num(0);rev=q.num(1);owner=q.str(2);until=q.num(3);current_schema=q.str(4);}
   // Lease+epoch checked in same BEGIN IMMEDIATE transaction as state/receipt/outbox.
   if(epoch!=t.epoch||owner!=t.owner||until<=now)
@@ -74,9 +74,9 @@ public:
   if(schema!=current_schema)throw std::logic_error("actor schema mismatch");
   {Stmt q(db_,"SELECT command,schema_fp,revision,reply FROM pb_receipt_v1 WHERE tenant=? AND space=? AND actor_type=? AND id=? AND op_id=?");bind(q,t.key);q.text(5,op);if(q.step()==SQLITE_ROW){if(q.blob(0)!=command||q.str(1)!=schema)
     throw std::logic_error("operation ID reused with different command/schema");
-   { Stmt out(db_,"SELECT event FROM pb_outbox_v1 WHERE tenant=? AND space=? AND actor_type=? AND id=? AND revision=?");
+   { Stmt out(db_,"SELECT event,op_id FROM pb_outbox_v1 WHERE tenant=? AND space=? AND actor_type=? AND id=? AND revision=?");
      bind(out,t.key);out.i64(5,q.num(2));
-     if(out.step()!=SQLITE_ROW||out.blob(0)!=event)
+     if(out.step()!=SQLITE_ROW||out.blob(0)!=event||out.str(1)!=op)
        throw std::logic_error("operation ID replay changed the outbox event"); }
    PrimaryBackupCommitV1 r{q.num(2),q.blob(3),true};tx.commit();return r;}}
   if(rev!=expected)throw std::logic_error("actor revision conflict");
@@ -103,6 +103,11 @@ private:
  static void token(const PrimaryBackupTokenV1&t){key(t.key);label(t.owner);if(t.epoch<=0)throw std::invalid_argument("invalid token epoch");}
  static void time_bounds(std::int64_t now,std::int64_t lease){if(now<0||lease<=0||lease>max_lease||now>std::numeric_limits<std::int64_t>::max()-lease)throw std::invalid_argument("invalid lease duration/time");}
  static void bind(Stmt&s,const PrimaryBackupKeyV1&k,int i=1){s.text(i,k.tenant);s.text(i+1,k.name_space);s.text(i+2,k.actor_type);s.text(i+3,k.object_id);}
+ // Persist a trusted time observation even if the following business transaction
+ // rejects an expired token or conflicts. A rejected call must not resurrect
+ // an expired lease when the clock subsequently moves backwards. The second
+ // clock check under the business transaction closes inter-process races.
+ void observe_clock(std::int64_t now){Tx observation(*this);clock(now);observation.commit();}
  void clock(std::int64_t now){Stmt q(db_,"SELECT last_now_ms FROM pb_clock_v1 WHERE singleton=1");if(q.step()!=SQLITE_ROW||now<q.num(0))throw std::logic_error("host clock moved backwards; fail closed");Stmt u(db_,"UPDATE pb_clock_v1 SET last_now_ms=? WHERE singleton=1");u.i64(1,now);u.done();}
 };
 } // namespace ores::durable
