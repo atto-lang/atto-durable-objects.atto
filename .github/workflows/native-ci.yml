@@ -42,7 +42,7 @@ jobs:
           cmake -S . -B "$build_dir" -DCMAKE_BUILD_TYPE="$BUILD_TYPE" -DCMAKE_CXX_COMPILER=g++
           cmake --build "$build_dir" --parallel 2
           ctest --test-dir "$build_dir" --show-only=json-v1 > "$RUNNER_TEMP/ctest-list.json"
-          python3 -c 'import json,sys; names={t["name"] for t in json.load(open(sys.argv[1]))["tests"]}; expected={"sqlite_durable_storage_test","durable_isolate_queues","durable_persisted_fence_guard"}; assert names==expected, (names,expected)' "$RUNNER_TEMP/ctest-list.json"
+          python3 -c 'import json,sys; names={t["name"] for t in json.load(open(sys.argv[1]))["tests"]}; expected={"sqlite_durable_storage_test","durable_isolate_queues","durable_persisted_fence_guard","durable_workflow_replay_oracle","primary_backup_process_pair","actor_sync_two_process_reference","actor_sync_hardening_reference","actor_sync_crash_recovery_reference","actor_sync_cart_host_reference","actor_sync_projection_migration_reference","snapshot_admission_v1"}; assert names==expected, (names,expected)' "$RUNNER_TEMP/ctest-list.json"
           ctest --test-dir "$build_dir" --output-on-failure
   address-undefined:
     name: ${{ matrix.compiler }} ASan + UBSan
@@ -78,6 +78,12 @@ jobs:
             -Inative/include native/tenant_runtime.cpp native/tests/durable_isolate_queues_test.cpp \
             -lsqlite3 -o "$RUNNER_TEMP/durable-native-test"
           "$RUNNER_TEMP/durable-native-test"
+          for suite in primary_backup_store_v1 actor_sync actor_sync_hardening actor_sync_crash_recovery actor_sync_cart_e2e actor_sync_projection_migration snapshot_admission_v1; do
+            "$CXX" -std=c++17 -pthread -O1 -g -Wall -Wextra -Wpedantic -Werror -UNDEBUG \
+              -fno-omit-frame-pointer -fsanitize=address,undefined -Inative/include \
+              "native/tests/${suite}_test.cpp" -lsqlite3 -o "$RUNNER_TEMP/${suite}"
+            timeout 90 "$RUNNER_TEMP/${suite}"
+          done
           echo "EXACT_HEAD_NATIVE_ASAN_UBSAN_PASS=${{ github.event.pull_request.head.sha || github.sha }}"
   thread-sanitizer:
     name: GCC ThreadSanitizer
