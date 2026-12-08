@@ -3,11 +3,13 @@ on:
   pull_request:
     paths:
       - 'tests/distributed_state_migration_model_v1.mjs'
+      - 'tests/persistent_crdt_sqlite_v1.cpp'
       - '.github/workflows/distributed-state-reference-v1.yml'
       - 'docs/proposals/distributed-state-v0.md'
   push:
     paths:
       - 'tests/distributed_state_migration_model_v1.mjs'
+      - 'tests/persistent_crdt_sqlite_v1.cpp'
       - '.github/workflows/distributed-state-reference-v1.yml'
   workflow_dispatch:
 permissions:
@@ -27,3 +29,39 @@ jobs:
         run: |
           test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
           node tests/distributed_state_migration_model_v1.mjs
+
+  persistent-crdt:
+    name: Persistent CRDT host process recovery (${{ matrix.compiler }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler: [g++, clang++]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Verify source identity before building
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          path=tests/persistent_crdt_sqlite_v1.cpp
+          test "$(git hash-object --no-filters "$path")" = "$(git rev-parse "HEAD:$path")"
+          git ls-tree HEAD "$path"
+      - name: Compile and execute process recovery with sanitizers
+        env:
+          CXX: ${{ matrix.compiler }}
+          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+          UBSAN_OPTIONS: halt_on_error=1
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y libsqlite3-dev
+          "$CXX" --version
+          "$CXX" -std=c++17 -Wall -Wextra -Wpedantic -Werror -UNDEBUG -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -no-pie tests/persistent_crdt_sqlite_v1.cpp -lsqlite3 -o "$RUNNER_TEMP/persistent-crdt"
+          timeout 60 "$RUNNER_TEMP/persistent-crdt"
+          echo "PERSISTENT_CRDT_HOST_PASS=$(git rev-parse HEAD)"
