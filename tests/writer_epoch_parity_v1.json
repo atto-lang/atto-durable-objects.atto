@@ -248,6 +248,46 @@
         "retired signature and role reassignment denied",
         "current quorum can recover"
       ]
+    },
+    {
+      "id": "DS46",
+      "name": "administrative receipts atomic with authority mutation",
+      "actions": [
+        "crash before and after supervisor rotation, recovery rotation and emergency recovery commits",
+        "reopen anchor and look up exact signed request"
+      ],
+      "expect": [
+        "precommit receipt absent",
+        "postcommit receipt stores original result and all three generations"
+      ]
+    },
+    {
+      "id": "DS47",
+      "name": "historical administrative reconciliation after later authority changes",
+      "actions": [
+        "perform all four administrative operations",
+        "query historical receipts after subsequent operations",
+        "replay obsolete request"
+      ],
+      "expect": [
+        "historical results immutable",
+        "lookup does not confer authority",
+        "obsolete request remains fenced"
+      ]
+    },
+    {
+      "id": "DS48",
+      "name": "administrative receipt identity and structural validation",
+      "actions": [
+        "change signature or capability digest",
+        "query wrong scope and anchor instance",
+        "corrupt receipt metadata to future epoch"
+      ],
+      "expect": [
+        "modified request does not match committed receipt",
+        "wrong identity rejected",
+        "future receipt rejected"
+      ]
     }
   ],
   "receipt_requirements": [
