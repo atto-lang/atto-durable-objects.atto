@@ -8,6 +8,7 @@ on:
       - 'CMakeLists.txt'
       - '.github/workflows/native-ci.yml'
       - 'scripts/**'
+      - 'tests/test_ci_checkout_head_20261106.py'
   workflow_dispatch:
 permissions:
   contents: read
@@ -47,6 +48,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          EXPECTED_HEAD="$EXPECTED_SHA" bash scripts/verify_ci_checkout_head.sh
           bash scripts/verify-native-tree.sh .
       - name: Test verifier success and fail-closed contracts (source-free fixture)
         run: |
@@ -70,6 +72,7 @@ jobs:
           EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          EXPECTED_HEAD="$EXPECTED_SHA" bash scripts/verify_ci_checkout_head.sh
           bash scripts/verify-native-tree.sh .
           git ls-tree -r HEAD native CMakeLists.txt
       - name: Install system SQLite development headers
@@ -108,6 +111,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          EXPECTED_HEAD="$EXPECTED_SHA" bash scripts/verify_ci_checkout_head.sh
           bash scripts/verify-native-tree.sh .
       - name: Build and execute assert-enabled CTest
         env:
@@ -142,6 +146,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          EXPECTED_HEAD="$EXPECTED_SHA" bash scripts/verify_ci_checkout_head.sh
           bash scripts/verify-native-tree.sh .
           sudo apt-get update && sudo apt-get install -y libsqlite3-dev
           for test_name in durable_isolate_queues_test durable_tenant_fault_quarantine_test durable_sqlite_vfs_fault_test; do
