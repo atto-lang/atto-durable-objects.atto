@@ -15,15 +15,25 @@ const digest = (stream, seq, epoch, id, delta, previous) => hash(['atto-journal-
 const validId = v => typeof v === 'string' && v.length>=1 && v.length<=64 && !/[^A-Za-z0-9_.:-]/.test(v);
 const validEpoch = v => Number.isSafeInteger(v) && v > 0 && v <= 0x7fffffff;
 const LIMIT = 64;
+const MAX_BATCH = 8;
+const requestDigest = (stream,id,deltas) => hash(['atto-journal-command-batch-v2',stream,id,'counter.delta.v1',deltas]);
 
 class Journal {
   constructor(path) {
     this.db = new DatabaseSync(path);
-    this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;
+    this.db.exec('PRAGMA busy_timeout=5000; BEGIN IMMEDIATE');
+    try {
+      const version=this.db.prepare('PRAGMA user_version').get().user_version;
+      const tables=this.db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").get().n;
+      if(version!==2 && (version!==0 || tables!==0)) throw Error('unsupported journal schema; explicit migration required');
+      this.db.exec(`PRAGMA foreign_keys=ON;
       CREATE TABLE IF NOT EXISTS streams(id TEXT PRIMARY KEY, epoch INTEGER NOT NULL CHECK(epoch>0), revision INTEGER NOT NULL CHECK(revision>=0), head TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS events(stream TEXT NOT NULL REFERENCES streams(id), seq INTEGER NOT NULL CHECK(seq>0), epoch INTEGER NOT NULL, op TEXT NOT NULL, delta INTEGER NOT NULL, previous TEXT NOT NULL, digest TEXT NOT NULL, PRIMARY KEY(stream,seq), UNIQUE(stream,op));
-      CREATE TABLE IF NOT EXISTS receipts(stream TEXT NOT NULL, op TEXT NOT NULL, request TEXT NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY(stream,op), FOREIGN KEY(stream,seq) REFERENCES events(stream,seq));
-      CREATE TABLE IF NOT EXISTS outbox(stream TEXT NOT NULL, op TEXT NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY(stream,op), FOREIGN KEY(stream,seq) REFERENCES events(stream,seq));`);
+      CREATE TABLE IF NOT EXISTS events(stream TEXT NOT NULL REFERENCES streams(id), seq INTEGER NOT NULL CHECK(seq>0), epoch INTEGER NOT NULL, op TEXT NOT NULL, delta INTEGER NOT NULL, previous TEXT NOT NULL, digest TEXT NOT NULL, PRIMARY KEY(stream,seq));
+      CREATE TABLE IF NOT EXISTS receipts(stream TEXT NOT NULL, op TEXT NOT NULL, request TEXT NOT NULL, first_seq INTEGER NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY(stream,op), FOREIGN KEY(stream,first_seq) REFERENCES events(stream,seq), FOREIGN KEY(stream,seq) REFERENCES events(stream,seq));
+      CREATE TABLE IF NOT EXISTS outbox(stream TEXT NOT NULL, op TEXT NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY(stream,seq), FOREIGN KEY(stream,seq) REFERENCES events(stream,seq)); PRAGMA user_version=2;`);
+      this.db.exec('COMMIT');
+      this.db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON');
+    } catch(e) {try {this.db.exec('ROLLBACK');} catch {} this.db.close();throw e;}
   }
   close() { this.db.close(); }
   // Trusted single-host controller only; this is NOT distributed election.
@@ -33,8 +43,15 @@ class Journal {
     return r.changes === 1;
   }
   append(stream, epoch, revision, id, delta, fault = null) {
-    if (!validId(stream) || !validId(id) || !validEpoch(epoch) || !Number.isSafeInteger(revision) || revision < 0 || revision > LIMIT || !Number.isSafeInteger(delta) || Math.abs(delta)>1000) return {status:'INVALID'};
-    const request=hash(['atto-journal-command-v1',stream,id,'counter.delta.v1',delta]);
+    if(!Number.isSafeInteger(delta))return {status:'INVALID'};
+    return this.appendBatch(stream,epoch,revision,id,[delta],fault);
+  }
+  appendBatch(stream, epoch, revision, id, deltas, fault = null) {
+    if (!validId(stream) || !validId(id) || !validEpoch(epoch) || !Number.isSafeInteger(revision) || revision < 0 || revision > LIMIT || !Array.isArray(deltas) || deltas.length<1 || deltas.length>MAX_BATCH) return {status:'INVALID'};
+    // Array.from makes sparse slots explicit; never silently skip an event.
+    deltas=Array.from(deltas);
+    if(!deltas.every(delta=>Number.isSafeInteger(delta)&&Math.abs(delta)<=1000))return {status:'INVALID'};
+    const request=requestDigest(stream,id,deltas);
     // BEGIN failure is known not to have started this transaction. Never
     // translate a post-BEGIN commit error into a definite non-commit.
     try { this.db.exec('BEGIN IMMEDIATE'); } catch(e) {
@@ -53,12 +70,17 @@ class Journal {
         this.db.exec('ROLLBACK'); return {status:'DUPLICATE',seq:prior.seq};
       }
       if(s.revision!==revision) return finish('REVISION');
-      if(revision>=LIMIT) return finish('LIMIT');
-      const seq=revision+1;
-      const head=digest(stream,seq,epoch,id,delta,s.head);
-      this.db.prepare('INSERT INTO events VALUES(?,?,?,?,?,?,?)').run(stream,seq,epoch,id,delta,s.head,head);
-      this.db.prepare('INSERT INTO receipts VALUES(?,?,?,?)').run(stream,id,request,seq);
-      this.db.prepare('INSERT INTO outbox VALUES(?,?,?)').run(stream,id,seq);
+      if(deltas.length>LIMIT-revision) return finish('LIMIT');
+      let seq=revision, head=s.head;
+      for(const delta of deltas){
+        seq++;
+        const next=digest(stream,seq,epoch,id,delta,head);
+        this.db.prepare('INSERT INTO events VALUES(?,?,?,?,?,?,?)').run(stream,seq,epoch,id,delta,head,next);
+        this.db.prepare('INSERT INTO outbox VALUES(?,?,?)').run(stream,id,seq);
+        head=next;
+        if(fault==='mid-batch' && seq===revision+1)process.kill(process.pid,'SIGKILL');
+      }
+      this.db.prepare('INSERT INTO receipts VALUES(?,?,?,?,?)').run(stream,id,request,revision+1,seq);
       const updated=this.db.prepare('UPDATE streams SET revision=?,head=? WHERE id=? AND epoch=? AND revision=?').run(seq,head,stream,epoch,revision);
       if(updated.changes!==1) throw Error('CAS failed');
       if(fault==='before') process.kill(process.pid,'SIGKILL'); // test-only fault injection
@@ -77,14 +99,25 @@ class Journal {
     if(rows.length!==s.revision) throw Error('missing event');
     const receipts=this.db.prepare('SELECT * FROM receipts WHERE stream=? ORDER BY seq LIMIT ?').all(stream,LIMIT+1);
     const outbox=this.db.prepare('SELECT * FROM outbox WHERE stream=? ORDER BY seq LIMIT ?').all(stream,LIMIT+1);
-    if(receipts.length!==rows.length || outbox.length!==rows.length) throw Error('missing receipt or effect');
-    let previous=genesis(stream), value=0, lastEpoch=0;
+    if(receipts.length>rows.length || outbox.length!==rows.length) throw Error('missing receipt or effect');
+    let previous=genesis(stream), value=0, lastEpoch=0, receiptIndex=0, batch=[];
+    const seen=new Set();
     for(const [i,e] of rows.entries()) {
       if(e.seq!==i+1 || !validEpoch(e.epoch) || e.epoch<lastEpoch || e.epoch>s.epoch || !validId(e.op) || !Number.isSafeInteger(e.delta) || Math.abs(e.delta)>1000 || e.previous!==previous || e.digest!==digest(stream,e.seq,e.epoch,e.op,e.delta,previous)) throw Error('corrupt history');
-      const receipt=receipts[i], effect=outbox[i];
-      if(receipt.seq!==e.seq || receipt.op!==e.op || receipt.request!==hash(['atto-journal-command-v1',stream,e.op,'counter.delta.v1',e.delta]) || effect.seq!==e.seq || effect.op!==e.op) throw Error('corrupt receipt or effect');
+      const receipt=receipts[receiptIndex], effect=outbox[i];
+      if(!receipt || receipt.op!==e.op || !Number.isSafeInteger(receipt.first_seq) || !Number.isSafeInteger(receipt.seq) || receipt.seq<e.seq || receipt.seq>rows.length || effect.seq!==e.seq || effect.op!==e.op) throw Error('corrupt receipt or effect');
+      if(batch.length===0){
+        if(seen.has(e.op)||receipt.first_seq!==e.seq||receipt.seq-receipt.first_seq>=MAX_BATCH)throw Error('corrupt batch boundary');
+        seen.add(e.op);
+      } else if(e.epoch!==lastEpoch)throw Error('corrupt batch epoch');
+      batch.push(e.delta);
+      if(receipt.seq===e.seq){
+        if(receipt.request!==requestDigest(stream,e.op,batch))throw Error('corrupt receipt or effect');
+        receiptIndex++;batch=[];
+      }
       previous=e.digest; lastEpoch=e.epoch; value+=e.delta;
     }
+    if(batch.length!==0||receiptIndex!==receipts.length)throw Error('missing receipt or effect');
     if(previous!==s.head) throw Error('invalid head digest');
     return {value,revision:s.revision};
   }
@@ -163,6 +196,9 @@ if(process.argv[2]==='race-child') {
     process.send({result},()=>process.disconnect());
   });
   process.send({ready:true});
+} else if(process.argv[2]==='batch-child') {
+  const j=new Journal(process.argv[3]); j.appendBatch('s',1,0,'batch',[7,-2,4],process.argv[4]);
+  throw Error('batch fault hook failed to kill child');
 } else if(process.argv[2]==='child') {
   const j=new Journal(process.argv[3]); j.append('tenant.account',1,0,'op1',7,process.argv[4]);
   throw Error('fault hook failed to kill child');
@@ -256,4 +292,47 @@ if(process.argv[2]==='race-child') {
       assert.deepEqual(j.counts('s'),[1,1,1]);
     } finally {other.close();}
   }));
+
+  test('multi-event batch has one receipt and stable ordered event/effect identities',()=>withJournal((j,path,reopen)=>{
+    j.installEpoch('s',1);
+    assert.deepEqual(j.appendBatch('s',1,0,'a',[7,-2,4]),{status:'COMMITTED',seq:3});
+    j=reopen();assert.deepEqual(j.recover('s'),{value:9,revision:3});
+    assert.deepEqual(j.counts('s'),[3,1,3]);
+    assert(j.installEpoch('s',2));
+    assert.equal(j.appendBatch('s',1,0,'a',[7,-2,4]).status,'STALE');
+    assert.deepEqual(j.appendBatch('s',2,0,'a',[7,-2,4]),{status:'DUPLICATE',seq:3});
+    assert.equal(j.appendBatch('s',2,0,'a',[4,-2,7]).status,'CONFLICT');
+    assert.equal(j.append('s',2,0,'a',7).status,'CONFLICT');
+    assert.deepEqual(j.counts('s'),[3,1,3]);
+  }));
+  for(const phase of ['mid-batch','before','after'])test('batch SIGKILL '+phase,()=>withJournal((j,path,reopen)=>{
+    j.installEpoch('s',1);
+    const r=spawnSync(process.execPath,[fileURLToPath(import.meta.url),'batch-child',path,phase],{timeout:10000});
+    assert.equal(r.signal,'SIGKILL',String(r.stderr));j=reopen();
+    const committed=phase==='after';
+    assert.deepEqual(j.counts('s'),committed?[3,1,3]:[0,0,0]);
+    assert.deepEqual(j.recover('s'),{value:committed?9:0,revision:committed?3:0});
+    assert.equal(j.appendBatch('s',1,0,'batch',[7,-2,4]).status,committed?'DUPLICATE':'COMMITTED');
+    assert.deepEqual(j.counts('s'),[3,1,3]);
+  }));
+  test('batch rejects sparse, oversized and over-capacity inputs atomically',()=>withJournal(j=>{
+    j.installEpoch('s',1);
+    for(const invalid of [[],Array(2),[1,1001],Array(9).fill(1),[NaN]])assert.equal(j.appendBatch('s',1,0,'a',invalid).status,'INVALID');
+    for(let i=0;i<7;i++)assert.equal(j.appendBatch('s',1,i*8,'b'+i,Array(8).fill(1)).status,'COMMITTED');
+    assert.equal(j.appendBatch('s',1,56,'last',Array(7).fill(1)).status,'COMMITTED');
+    assert.equal(j.appendBatch('s',1,63,'overflow',[1,2]).status,'LIMIT');
+    assert.deepEqual(j.counts('s'),[63,8,63]);assert.deepEqual(j.recover('s'),{value:63,revision:63});
+  }));
+  test('receipt boundary corruption prevents recovery and append',()=>withJournal(j=>{
+    j.installEpoch('s',1);j.appendBatch('s',1,0,'a',[1,2]);
+    j.db.prepare('UPDATE receipts SET first_seq=2 WHERE stream=? AND op=?').run('s','a');
+    assert.throws(()=>j.recover('s'),/corrupt batch/);
+    assert.equal(j.append('s',1,2,'b',1).status,'CORRUPT');
+  }));
+  test('legacy unversioned storage is rejected without implicit migration',()=>{
+    const dir=mkdtempSync(join(tmpdir(),'atto-legacy-'));const path=join(dir,'journal.db');
+    try{const db=new DatabaseSync(path);db.exec('CREATE TABLE streams(id TEXT PRIMARY KEY)');db.close();
+      assert.throws(()=>new Journal(path),/explicit migration required/);
+    }finally{rmSync(dir,{recursive:true,force:true});}
+  });
 }
