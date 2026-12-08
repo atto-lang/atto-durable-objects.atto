@@ -31,19 +31,61 @@ const requestDigest = (stream,id,events) => events.every(e=>e[0]===1)
   ? hash(['atto-journal-command-batch-v2',stream,id,'counter.delta.v1',events.map(e=>e[1])])
   : hash(['atto-journal-command-versioned-v3',stream,id,events]);
 
+const V2_DDL = `CREATE TABLE streams(id TEXT PRIMARY KEY, epoch INTEGER NOT NULL CHECK(epoch>0), revision INTEGER NOT NULL CHECK(revision>=0), head TEXT NOT NULL);
+CREATE TABLE events(stream TEXT NOT NULL REFERENCES streams(id), seq INTEGER NOT NULL CHECK(seq>0), epoch INTEGER NOT NULL, op TEXT NOT NULL, delta INTEGER NOT NULL, previous TEXT NOT NULL, digest TEXT NOT NULL, PRIMARY KEY(stream,seq));
+CREATE TABLE receipts(stream TEXT NOT NULL, op TEXT NOT NULL, request TEXT NOT NULL, first_seq INTEGER NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY(stream,op), FOREIGN KEY(stream,first_seq) REFERENCES events(stream,seq), FOREIGN KEY(stream,seq) REFERENCES events(stream,seq));
+CREATE TABLE outbox(stream TEXT NOT NULL, op TEXT NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY(stream,seq), FOREIGN KEY(stream,seq) REFERENCES events(stream,seq));`;
+const normalizeDDL = sql => sql.replace(/\s+/g,'').replace(/;$/,'').toLowerCase();
+const V2_TABLES = new Map(V2_DDL.split(';').filter(x=>x.trim()).map(x=>[x.trim().match(/^CREATE TABLE (\w+)/)[1],normalizeDDL(x)]));
+const MAX_MIGRATION_STREAMS=32;
+
 class Journal {
+  // Explicit offline migration. Storage format v2 contained only schema-v1 events.
+  // Caller must quiesce old clients; BEGIN IMMEDIATE serializes DB writers.
+  static migrateV2(path,fault=null) {
+    const db=new DatabaseSync(path);
+    try{
+      db.exec('PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; BEGIN IMMEDIATE');
+      if(db.prepare('PRAGMA user_version').get().user_version!==2)throw Error('expected storage version 2');
+      const objects=db.prepare("SELECT name,type,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY name").all();
+      if(objects.length!==V2_TABLES.size||objects.some(x=>x.type!=='table'||!V2_TABLES.has(x.name)||normalizeDDL(x.sql)!==V2_TABLES.get(x.name)))throw Error('unexpected v2 schema');
+      if(db.prepare('PRAGMA integrity_check').get().integrity_check!=='ok'||db.prepare('PRAGMA foreign_key_check').get())throw Error('invalid database integrity');
+      const streams=db.prepare('SELECT * FROM streams ORDER BY id LIMIT ?').all(MAX_MIGRATION_STREAMS+1);
+      if(streams.length>MAX_MIGRATION_STREAMS)throw Error('migration stream budget exceeded');
+      db.exec('ALTER TABLE events ADD COLUMN schema_version INTEGER NOT NULL DEFAULT 1');
+      if(fault==='after-ddl')process.kill(process.pid,'SIGKILL');
+      const view=Object.create(Journal.prototype);view.db=db;
+      for(const stream of streams){
+        if(!validId(stream.id))throw Error('invalid stream identity');
+        view.verifyHistory(stream.id,stream);
+      }
+      db.exec('PRAGMA user_version=3');
+      if(fault==='before-commit')process.kill(process.pid,'SIGKILL');
+      db.exec('COMMIT');
+      if(fault==='after-commit')process.kill(process.pid,'SIGKILL');
+      return {status:'MIGRATED',streams:streams.length};
+    }catch(e){try{db.exec('ROLLBACK')}catch{}throw e;}
+    finally{db.close();}
+  }
   constructor(path) {
     this.db = new DatabaseSync(path);
-    this.db.exec('PRAGMA busy_timeout=5000; BEGIN IMMEDIATE');
+    this.db.exec('PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON; BEGIN IMMEDIATE');
     try {
       const version=this.db.prepare('PRAGMA user_version').get().user_version;
       const tables=this.db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").get().n;
       if(version!==3 && (version!==0 || tables!==0)) throw Error('unsupported journal schema; explicit migration required');
-      this.db.exec(`PRAGMA foreign_keys=ON;
+      if(version===0)this.db.exec(`
       CREATE TABLE IF NOT EXISTS streams(id TEXT PRIMARY KEY, epoch INTEGER NOT NULL CHECK(epoch>0), revision INTEGER NOT NULL CHECK(revision>=0), head TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS events(stream TEXT NOT NULL REFERENCES streams(id), seq INTEGER NOT NULL CHECK(seq>0), epoch INTEGER NOT NULL, op TEXT NOT NULL, delta INTEGER NOT NULL, previous TEXT NOT NULL, digest TEXT NOT NULL, schema_version INTEGER NOT NULL, PRIMARY KEY(stream,seq));
       CREATE TABLE IF NOT EXISTS receipts(stream TEXT NOT NULL, op TEXT NOT NULL, request TEXT NOT NULL, first_seq INTEGER NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY(stream,op), FOREIGN KEY(stream,first_seq) REFERENCES events(stream,seq), FOREIGN KEY(stream,seq) REFERENCES events(stream,seq));
       CREATE TABLE IF NOT EXISTS outbox(stream TEXT NOT NULL, op TEXT NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY(stream,seq), FOREIGN KEY(stream,seq) REFERENCES events(stream,seq)); PRAGMA user_version=3;`);
+      else {
+        const expected=['events','outbox','receipts','streams'];
+        const objects=this.db.prepare("SELECT name,type FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY name").all();
+        if(objects.length!==4||objects.some((x,i)=>x.type!=='table'||x.name!==expected[i]))throw Error('invalid v3 storage objects');
+        const columns=this.db.prepare('PRAGMA table_info(events)').all().map(x=>x.name);
+        if(JSON.stringify(columns)!==JSON.stringify(['stream','seq','epoch','op','delta','previous','digest','schema_version']))throw Error('invalid v3 event schema');
+      }
       this.db.exec('COMMIT');
       this.db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON');
     } catch(e) {try {this.db.exec('ROLLBACK');} catch {} this.db.close();throw e;}
@@ -203,7 +245,10 @@ async function withRaceJournal(fn) {
   const path=join(dir,'journal.db'); const j=new Journal(path);
   try { await fn(j,path); } finally {j.close();rmSync(dir,{recursive:true,force:true});}
 }
-if(process.argv[2]==='race-child') {
+if(process.argv[2]==='migration-child') {
+  Journal.migrateV2(process.argv[3],process.argv[4]);
+  throw Error('migration fault failed to kill child');
+} else if(process.argv[2]==='race-child') {
   const j=new Journal(process.argv[3]);
   process.once('message',command=>{
     let result;
@@ -395,4 +440,75 @@ if(process.argv[2]==='race-child') {
       assert.throws(()=>new Journal(path),/explicit migration required/);
     }finally{rmSync(dir,{recursive:true,force:true});}
   });
+
+  function legacyFixture(path){
+    const db=new DatabaseSync(path);
+    db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; '+V2_DDL+' PRAGMA user_version=2');
+    for(const stream of ['s','t']){
+      let prev=genesis(stream);
+      db.prepare('INSERT INTO streams VALUES(?,?,?,?)').run(stream,2,0,prev);
+      let seq=0;
+      for(const [op,epoch,deltas] of [['a',1,[7,-2]],['b',2,[4]]]){
+        const first=seq+1;
+        for(const delta of deltas){
+          seq++;
+          const d=digest(stream,seq,epoch,op,delta,prev);
+          db.prepare('INSERT INTO events VALUES(?,?,?,?,?,?,?)').run(stream,seq,epoch,op,delta,prev,d);
+          db.prepare('INSERT INTO outbox VALUES(?,?,?)').run(stream,op,seq);prev=d;
+        }
+        db.prepare('INSERT INTO receipts VALUES(?,?,?,?,?)').run(stream,op,hash(['atto-journal-command-batch-v2',stream,op,'counter.delta.v1',deltas]),first,seq);
+      }
+      db.prepare('UPDATE streams SET revision=?,head=? WHERE id=?').run(seq,prev,stream);
+    }
+    db.close();
+  }
+  function withLegacy(fn){
+    const dir=mkdtempSync(join(tmpdir(),'atto-migrate-'));const path=join(dir,'journal.db');
+    try{legacyFixture(path);fn(path);}finally{rmSync(dir,{recursive:true,force:true});}
+  }
+  function legacyRows(path){
+    const db=new DatabaseSync(path);
+    try{return ['streams','events','receipts','outbox'].map(t=>db.prepare('SELECT * FROM '+t+' ORDER BY 1,2').all().map(({schema_version,...row})=>row));}
+    finally{db.close();}
+  }
+  function storageVersion(path){const db=new DatabaseSync(path);try{return db.prepare('PRAGMA user_version').get().user_version;}finally{db.close();}}
+  test('explicit v2 migration preserves all original rows and receipts',()=>withLegacy(path=>{
+    const before=legacyRows(path);
+    assert.throws(()=>new Journal(path),/explicit migration required/);
+    assert.deepEqual(Journal.migrateV2(path),{status:'MIGRATED',streams:2});
+    assert.equal(storageVersion(path),3);assert.deepEqual(legacyRows(path),before);
+    const j=new Journal(path);try{
+      for(const stream of ['s','t']){
+        assert.deepEqual(j.recover(stream),{value:9,revision:3});
+        assert.deepEqual(j.appendBatch(stream,2,0,'a',[7,-2]),{status:'DUPLICATE',seq:2});
+        assert.equal(j.appendVersionedBatch(stream,2,3,'c',[[2,2000]]).status,'COMMITTED');
+        assert.deepEqual(j.recover(stream),{value:11,revision:4});
+      }
+    }finally{j.close();}
+    assert.throws(()=>Journal.migrateV2(path),/expected storage version 2/);
+  }));
+  for(const phase of ['after-ddl','before-commit','after-commit'])test('migration SIGKILL '+phase,()=>withLegacy(path=>{
+    const before=legacyRows(path);
+    const r=spawnSync(process.execPath,[fileURLToPath(import.meta.url),'migration-child',path,phase],{timeout:10000});
+    assert.equal(r.signal,'SIGKILL',String(r.stderr));
+    assert.equal(storageVersion(path),phase==='after-commit'?3:2);
+    assert.deepEqual(legacyRows(path),before);
+    if(phase!=='after-commit')Journal.migrateV2(path);
+    const j=new Journal(path);try{assert.deepEqual(j.recover('s'),{value:9,revision:3});}finally{j.close();}
+  }));
+  test('corrupted legacy receipt rejects migration atomically',()=>withLegacy(path=>{
+    const db=new DatabaseSync(path);db.exec("UPDATE receipts SET request='bad' WHERE stream='s'");db.close();
+    const before=legacyRows(path);
+    assert.throws(()=>Journal.migrateV2(path),/corrupt receipt/);
+    assert.equal(storageVersion(path),2);assert.deepEqual(legacyRows(path),before);
+    const check=new DatabaseSync(path);try{assert(!check.prepare('PRAGMA table_info(events)').all().some(x=>x.name==='schema_version'));}finally{check.close();}
+  }));
+  test('unexpected v2 trigger and missing v3 table fail closed',()=>withLegacy(path=>{
+    let db=new DatabaseSync(path);db.exec('CREATE TRIGGER unexpected AFTER INSERT ON events BEGIN SELECT 1; END');db.close();
+    assert.throws(()=>Journal.migrateV2(path),/unexpected v2 schema/);assert.equal(storageVersion(path),2);
+    db=new DatabaseSync(path);db.exec('DROP TRIGGER unexpected');db.close();Journal.migrateV2(path);
+    db=new DatabaseSync(path);db.exec('DROP TABLE outbox');db.close();
+    assert.throws(()=>new Journal(path),/invalid v3 storage objects/);
+    db=new DatabaseSync(path);try{assert.equal(db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE name='outbox'").get().n,0);}finally{db.close();}
+  }));
 }
