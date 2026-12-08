@@ -288,6 +288,48 @@
         "wrong identity rejected",
         "future receipt rejected"
       ]
+    },
+    {
+      "id": "DS49",
+      "name": "signed administrative validity windows",
+      "actions": [
+        "submit signed permits before start, at start, just before expiry and at expiry",
+        "modify signed expiration",
+        "exceed maximum permit duration"
+      ],
+      "expect": [
+        "half-open interval enforced",
+        "signature binds both time bounds",
+        "invalid interval rejected"
+      ]
+    },
+    {
+      "id": "DS50",
+      "name": "durable clock admission and rollback",
+      "actions": [
+        "observe expired permit at later clock",
+        "restart",
+        "retry otherwise authorized request at older clock"
+      ],
+      "expect": [
+        "rejected expiry still advances watermark",
+        "rollback rejected",
+        "no authority mutation or success receipt"
+      ]
+    },
+    {
+      "id": "DS51",
+      "name": "takeover receipt crash boundaries",
+      "actions": [
+        "exit process immediately before anchor commit",
+        "exit after commit before response",
+        "query original request after expiry"
+      ],
+      "expect": [
+        "before commit old epoch and absent receipt",
+        "after commit new epoch and original durable receipt",
+        "historical lookup independent of expiry"
+      ]
     }
   ],
   "receipt_requirements": [
