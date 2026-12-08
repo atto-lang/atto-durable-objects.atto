@@ -1,0 +1,104 @@
+name: Distributed state bounded reference
+on:
+  pull_request:
+    paths:
+      - 'tests/distributed_state_migration_model_v1.mjs'
+      - 'tests/*receipt*'
+      - 'tests/*model.py'
+      - 'tests/recovery_membership_model.mjs'
+      - 'native/include/ores/durable/authenticated_receipt_store_v1.hpp'
+      - 'scripts/verify_ci_checkout_head.sh'
+      - 'tests/persistent_crdt_sqlite_v1.cpp'
+      - 'native/include/ores/durable/persistent_crdt_sqlite_v1.hpp'
+      - '.github/workflows/distributed-state-reference-v1.yml'
+      - 'docs/proposals/distributed-state-v0.md'
+  push:
+    paths:
+      - 'tests/distributed_state_migration_model_v1.mjs'
+      - 'tests/*receipt*'
+      - 'tests/*model.py'
+      - 'tests/recovery_membership_model.mjs'
+      - 'native/include/ores/durable/authenticated_receipt_store_v1.hpp'
+      - 'scripts/verify_ci_checkout_head.sh'
+      - 'tests/persistent_crdt_sqlite_v1.cpp'
+      - 'native/include/ores/durable/persistent_crdt_sqlite_v1.hpp'
+      - '.github/workflows/distributed-state-reference-v1.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  bounded-model:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Verify exact checkout and execute bounded reference
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          bash scripts/verify_ci_checkout_head.sh
+          node tests/distributed_state_migration_model_v1.mjs
+          node tests/recovery_membership_model.mjs
+
+  persistent-crdt:
+    name: Persistent CRDT host process recovery (${{ matrix.compiler }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler: [g++, clang++]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Verify source identity before building
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          for path in tests/persistent_crdt_sqlite_v1.cpp native/include/ores/durable/persistent_crdt_sqlite_v1.hpp; do
+            test -f "$path" && test ! -L "$path"
+            test "$(git hash-object --no-filters "$path")" = "$(git rev-parse "HEAD:$path")"
+            git ls-tree HEAD "$path"
+          done
+      - name: Compile and execute process recovery with sanitizers
+        env:
+          CXX: ${{ matrix.compiler }}
+          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+          UBSAN_OPTIONS: halt_on_error=1
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y libsqlite3-dev
+          "$CXX" --version
+          "$CXX" -std=c++17 -Wall -Wextra -Wpedantic -Werror -UNDEBUG -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -no-pie -pthread -Inative/include tests/persistent_crdt_sqlite_v1.cpp -lsqlite3 -o "$RUNNER_TEMP/persistent-crdt"
+          timeout 60 "$RUNNER_TEMP/persistent-crdt"
+          echo "PERSISTENT_CRDT_HOST_PASS=$(git rev-parse HEAD)"
+
+  authenticated-receipts:
+    name: Authenticated receipt and recovery host matrix
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Verify physical source and exact HEAD
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: bash scripts/verify_ci_checkout_head.sh
+      - name: Install native build dependencies
+        run: sudo apt-get update && sudo apt-get install -y g++ clang libsqlite3-dev libssl-dev
+      - name: Execute host tests and bounded protocol models
+        run: |
+          set -euo pipefail
+          bash tests/run_authenticated_receipts.sh
+          echo "AUTHENTICATED_RECEIPTS_HOST_PASS=$(git rev-parse HEAD)"

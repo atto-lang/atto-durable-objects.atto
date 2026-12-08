@@ -1,0 +1,58 @@
+{
+  "version": 1,
+  "qualification": "NOT_EXECUTED",
+  "backends": [
+    "java",
+    "rs",
+    "llvm",
+    "cranelift",
+    "net",
+    "wasm",
+    "js",
+    "forge",
+    "wasmtime"
+  ],
+  "scenarios": [
+    {
+      "id": "DS55",
+      "name": "write versus key cutover contention",
+      "actions": [
+        "open two old-generation handles",
+        "race write with signed key cutover",
+        "reopen with full key ring and retry stable operation ID"
+      ],
+      "expect": [
+        "write-first invalidates stale signed head",
+        "rotation-first rejects old handle",
+        "exactly one durable receipt for operation ID"
+      ]
+    },
+    {
+      "id": "DS56",
+      "name": "pending authenticated suffix blocks rotation",
+      "actions": [
+        "interrupt anchor publication after local commit",
+        "attempt rotation against old anchored head",
+        "recover suffix and obtain new signed permit"
+      ],
+      "expect": [
+        "no cutover over unanchored suffix",
+        "original pending receipt is recovered",
+        "stale permit rejected; fresh permit succeeds"
+      ]
+    },
+    {
+      "id": "DS57",
+      "name": "post-cutover old-key authentication and schedule validation",
+      "actions": [
+        "independently compute old-key MAC for first rank in new generation",
+        "insert synthetic unanchored suffix on a test copy",
+        "remove persisted rotation identifier or submit oversized key ring"
+      ],
+      "expect": [
+        "old-generation MAC rejected without anchor promotion",
+        "missing rotation identifier and oversized ring fail closed"
+      ]
+    }
+  ]
+}
