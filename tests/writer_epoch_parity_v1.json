@@ -330,6 +330,48 @@
         "after commit new epoch and original durable receipt",
         "historical lookup independent of expiry"
       ]
+    },
+    {
+      "id": "DS52",
+      "name": "authorized receipt key cutover",
+      "actions": [
+        "sign receipt-key permit bound to current writer and supervisor generations and exact anchor head",
+        "rotate to fresh key",
+        "reopen using full historical key ring"
+      ],
+      "expect": [
+        "old history unchanged",
+        "new receipts use new key",
+        "stale handle and wrong key denied"
+      ]
+    },
+    {
+      "id": "DS53",
+      "name": "receipt key rotation crash and historical retry",
+      "actions": [
+        "crash immediately before and after anchor rotation commit",
+        "lookup exact rotation receipt",
+        "retry operation recorded in old generation"
+      ],
+      "expect": [
+        "before commit old schedule and absent rotation receipt",
+        "after commit new schedule and immutable rotation receipt",
+        "historical retry unchanged"
+      ]
+    },
+    {
+      "id": "DS54",
+      "name": "receipt key schedule exclusion and takeover",
+      "actions": [
+        "attempt forged permit, stale head and reused key",
+        "attempt consecutive empty generation rotation",
+        "tamper old receipt",
+        "take over with complete historical key ring"
+      ],
+      "expect": [
+        "reject invalid rotation and corrupted history",
+        "takeover preserves verified history"
+      ]
     }
   ],
   "receipt_requirements": [
