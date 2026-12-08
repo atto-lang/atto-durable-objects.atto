@@ -33,6 +33,7 @@ struct RecoveryApprovalV1 { I slot; SupervisorSignatureV1 signature; };
 struct EmergencyRecoveryV1 { std::string instance; I expected_generation,expected_epoch; SupervisorPublicV1 next_key; std::string next_digest; SupervisorSignatureV1 next_signature; std::array<RecoveryApprovalV1,2> approvals; I recovery_generation=1; AdminWindowV1 window{}; };
 struct RecoveryRotationV1 { std::string instance; I expected_generation,slot; SupervisorPublicV1 next_key; SupervisorSignatureV1 next_signature; std::array<RecoveryApprovalV1,2> approvals; AdminWindowV1 window{}; };
 struct SupervisorStateV1 { I generation; SupervisorPublicV1 public_key; };
+struct ReceiptFreezeV1 { std::string instance; I recovery_generation; AdminWindowV1 window; std::array<RecoveryApprovalV1,2> approvals; };
 struct ReceiptKeyRotationV1 { std::string instance,expected_mac,next_digest; I epoch,supervisor_generation,generation,rank; AdminWindowV1 window; SupervisorSignatureV1 signature; };
 struct AuthHeadV1 { I rank; Pair pair; std::string mac; };
 struct AdminReceiptV1 { I kind,result,epoch,supervisor_generation,recovery_generation; };
@@ -63,6 +64,11 @@ class AuthenticatedReceiptStoreV1 {
  public:
  static std::string capability_digest(const WriterCapabilityV1& c){require(nonzero(c),"invalid writer capability");std::array<unsigned char,32> digest{};unsigned int n=0;require(EVP_Digest(c.data(),c.size(),digest.data(),&n,EVP_sha256(),nullptr)==1&&n==digest.size(),"capability digest failed");return hex(digest.data(),digest.size());}
  static std::string receipt_key_digest(const AuthKeyV1& k){require(nonzero(k),"invalid receipt key");std::string msg;field(msg,"atto.crdt.receipt.key.digest.v1");field(msg,key_bytes(k));return admin_digest(msg);}
+ static std::string receipt_freeze_message(const std::string& s,I c,I w,const ReceiptFreezeV1& p){
+  label(s);require(c>0&&(w==0||w==1)&&p.recovery_generation>0&&hex64(p.instance),"invalid receipt freeze permit");
+  std::string msg;field(msg,"atto.crdt.receipt.freeze.ed25519.v1");field(msg,s);u64(msg,c);u64(msg,w);field(msg,p.instance);u64(msg,p.recovery_generation);append_window(msg,p.window);return msg;
+ }
+ static std::string receipt_freeze_id(const std::string& s,I c,I w,const ReceiptFreezeV1& p){auto msg=receipt_freeze_message(s,c,w,p);append_approvals(msg,p.approvals);return admin_digest(msg);}
  static std::string receipt_key_rotation_message(const std::string& s,I c,I w,const ReceiptKeyRotationV1& p){
   label(s);require(c>0&&(w==0||w==1)&&p.epoch>0&&p.supervisor_generation>0&&p.generation>0&&p.rank>=1&&p.rank<cap&&hex64(p.instance)&&hex64(p.expected_mac)&&hex64(p.next_digest),"invalid receipt key permit");
   std::string msg;field(msg,"atto.crdt.receipt.key.rotation.ed25519.v1");field(msg,s);u64(msg,c);u64(msg,w);field(msg,p.instance);u64(msg,p.epoch);u64(msg,p.supervisor_generation);u64(msg,p.generation);u64(msg,p.rank);field(msg,p.expected_mac);field(msg,p.next_digest);append_window(msg,p.window);return msg;
@@ -143,7 +149,8 @@ class AuthenticatedReceiptStoreV1 {
  static void identity(Db& db,const std::string& s,I c,I w){Stmt q(db,"SELECT scope,config,writer FROM identity WHERE singleton=1");require(q.row()&&q.text(0)==s&&q.get(1)==c&&q.get(2)==w,"identity mismatch");require(scalar(db,"SELECT count(*) FROM identity")==1,"identity inventory");}
  static void create_identity(Db& db,const std::string& s,I c,I w){db.exec("CREATE TABLE identity(singleton INTEGER PRIMARY KEY CHECK(singleton=1),scope TEXT NOT NULL,config INTEGER NOT NULL,writer INTEGER NOT NULL)");Stmt q(db,"INSERT INTO identity VALUES(1,?,?,?)");q.str(1,s);q.num(2,c);q.num(3,w);q.done();}
  I trusted_epoch(){const auto e=scalar(anchor,"SELECT epoch FROM anchor_head WHERE singleton=1");require(e>0,"invalid writer epoch");return e;}
- void fence_epoch(){require(trusted_epoch()==epoch,"writer fenced");}
+ static void require_unfrozen(Db& db){require(scalar(db,"SELECT count(*) FROM receipt_freeze")==0,"receipt publication frozen");}
+ void fence_epoch(){require_unfrozen(anchor);require(trusted_epoch()==epoch,"writer fenced");}
  void fence(){fence_epoch();Stmt q(anchor,"SELECT capability FROM authority WHERE singleton=1");require(q.row()&&equal(q.text(0),capability_digest(capability)),"writer capability denied");}
  AuthHeadV1 trusted_head(){identity(anchor,scope,config,writer);Stmt q(anchor,"SELECT rank,p,n,mac FROM anchor_head WHERE singleton=1");require(q.row(),"missing anchor");AuthHeadV1 a{q.get(0),{q.get(1),q.get(2)},q.text(3)};bounded(a.pair);require(a.rank>=0&&a.rank<=cap&&a.pair.p+a.pair.n==a.rank&&a.mac.size()==64,"invalid anchor");return a;}
  // Recompute every receipt; the independently retained anchor must appear as
@@ -174,7 +181,7 @@ class AuthenticatedReceiptStoreV1 {
   require(seen,"anchor prefix missing or divergent");return h;
  }
  void publish(const AuthHeadV1& a,const AuthHeadV1& h){
-  require(h.rank>=a.rank,"anchor rollback");
+  require_unfrozen(anchor);require(h.rank>=a.rank,"anchor rollback");
   Stmt q(anchor,"UPDATE anchor_head SET rank=?,p=?,n=?,mac=? WHERE singleton=1 AND rank=? AND mac=?");q.num(1,h.rank);q.num(2,h.pair.p);q.num(3,h.pair.n);q.str(4,h.mac);q.num(5,a.rank);q.str(6,a.mac);q.done();require(sqlite3_changes(anchor.db)==1,"anchor CAS failed");
  }
  AuthenticatedReceiptStoreV1(const std::string& lp,const std::string& ap,std::string s,I c,I w,const ReceiptKeysV1& k,I e,const WriterCapabilityV1& token,bool provision,const std::string& instance={},const SupervisorPublicV1& supervisor={},const RecoveryKeysV1& recovery={}):anchor(ap,provision),local(lp,provision),scope(std::move(s)),config(c),writer(w),epoch(e),keys(k),capability(token){
@@ -192,6 +199,7 @@ class AuthenticatedReceiptStoreV1 {
    {Stmt q(anchor,"INSERT INTO used_supervisor_keys VALUES(?)");q.str(1,key_bytes(supervisor));q.done();}
    {Stmt q(anchor,"INSERT INTO used_capabilities VALUES(?)");q.str(1,digest);q.done();}
    anchor.exec("CREATE TABLE admin_clock(singleton INTEGER PRIMARY KEY CHECK(singleton=1),watermark INTEGER NOT NULL CHECK(watermark>=0));INSERT INTO admin_clock VALUES(1,0)");
+   anchor.exec("CREATE TABLE receipt_freeze(singleton INTEGER PRIMARY KEY CHECK(singleton=1),request_id TEXT NOT NULL,rank INTEGER NOT NULL,mac TEXT NOT NULL)");
    anchor.exec("CREATE TABLE admin_receipts(id TEXT PRIMARY KEY NOT NULL,kind INTEGER NOT NULL,result INTEGER NOT NULL,epoch INTEGER NOT NULL,supervisor_generation INTEGER NOT NULL,recovery_generation INTEGER NOT NULL) WITHOUT ROWID");
    require(keys.values.size()==1,"invalid provisioning key ring");
    anchor.exec("CREATE TABLE receipt_keys(generation INTEGER PRIMARY KEY,first_rank INTEGER NOT NULL UNIQUE,digest TEXT NOT NULL UNIQUE,rotation_id TEXT UNIQUE)");
@@ -266,6 +274,27 @@ class AuthenticatedReceiptStoreV1 {
   record_admin(db,admin_id(s,c,w,p),4,generation+1);
   if(hook)hook(0);
   tx->commit();if(hook)hook(1);return generation+1;
+ }
+ public:
+ // Irreversible containment of receipt-key compromise in this reference.
+ // No local log, old receipt key, or ordinary supervisor credential is needed.
+ static I freeze_receipts(const std::string& ap,const std::string& s,I c,I w,const ReceiptFreezeV1& p){return freeze_receipts_impl(ap,s,c,w,p,nullptr);}
+ static std::optional<I> receipt_freeze_status(const std::string& ap,const std::string& s,I c,I w,const std::string& instance,const std::string& id){
+  require(hex64(id),"invalid freeze receipt id");Db db(ap,false);durability(db);Tx tx(db);identity(db,s,c,w);(void)supervisor_state(db,instance);std::optional<I> result;
+  {Stmt q(db,"SELECT request_id,rank,mac FROM receipt_freeze WHERE singleton=1");if(q.row()){
+    const auto rank=q.get(1);require(rank>=0&&rank<=cap&&hex64(q.text(0))&&hex64(q.text(2)),"invalid freeze receipt");
+    Stmt head(db,"SELECT rank,mac FROM anchor_head WHERE singleton=1");require(head.row()&&head.get(0)==rank&&equal(head.text(1),q.text(2)),"frozen head changed");
+    if(equal(q.text(0),id))result=rank;
+  }}tx.commit();return result;
+ }
+ private:
+ static I freeze_receipts_impl(const std::string& ap,const std::string& s,I c,I w,const ReceiptFreezeV1& p,void(*hook)(int)){
+  const auto msg=receipt_freeze_message(s,c,w,p);Db db(ap,false);durability(db);auto tx=begin_admin(db,s,c,w,p.instance,p.window);
+  require(scalar(db,"SELECT recovery_generation FROM authority WHERE singleton=1")==p.recovery_generation,"recovery generation fenced");verify_recovery_quorum(db,msg,p.approvals);require_unfrozen(db);
+  I rank;std::string mac;{Stmt q(db,"SELECT rank,mac FROM anchor_head WHERE singleton=1");require(q.row(),"missing anchor");rank=q.get(0);mac=q.text(1);require(rank>=0&&rank<=cap&&hex64(mac),"invalid anchor");}
+  {Stmt q(db,"INSERT INTO receipt_freeze VALUES(1,?,?,?)");q.str(1,receipt_freeze_id(s,c,w,p));q.num(2,rank);q.str(3,mac);q.done();}
+  if(hook)hook(0);
+  tx->commit();if(hook)hook(1);return rank;
  }
  public:
  // Emergency authority is independent of the current supervisor and receipt key.

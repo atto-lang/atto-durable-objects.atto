@@ -34,3 +34,5 @@ python3 -B tests/admin_expiry_model.py
 python3 -B tests/receipt_key_schedule_model.py
 
 python3 -B tests/receipt_cutover_interleaving_model.py
+
+python3 -B tests/receipt_freeze_model.py
