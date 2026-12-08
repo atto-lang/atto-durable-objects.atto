@@ -30,5 +30,20 @@ int main(){
  bool cas=false;try{(void)b.commit(t,6007,1,"deposit-3","amount=1","payment.v1","16","event-3","bad");}catch(const std::logic_error& e){cas=std::string(e.what()).find("revision conflict")!=std::string::npos;}assert(cas);
  auto s=b.snapshot(key);assert(s.epoch==t.epoch&&s.revision==2&&s.state=="15"&&s.owner=="process-B");
  bool clock=false;try{(void)b.claim(key,"process-C",6004,1000);}catch(const std::logic_error& e){clock=std::string(e.what()).find("clock moved backwards")!=std::string::npos;}assert(clock);}
+ // Expiry observations must survive rejected calls and process restart.
+ PrimaryBackupTokenV1 live{key,"process-B",old.epoch+1,11002};
+ {PrimaryBackupStoreV1 b(db);bool expired=false;
+ try{(void)b.commit(live,11002,2,"late","amount=1","payment.v1","16","late","bad");}catch(const PrimaryBackupStaleV1&){expired=true;}assert(expired);}
+ {PrimaryBackupStoreV1 b(db);bool rollback=false;
+ try{(void)b.commit(live,11001,2,"late","amount=1","payment.v1","16","late","bad");}catch(const std::logic_error& e){rollback=std::string(e.what()).find("clock moved backwards")!=std::string::npos;}assert(rollback);
+ auto before=b.snapshot(key);assert(before.revision==2&&before.state=="15");
+ auto t=b.claim(key,"process-C",11002,5000);assert(t.epoch==live.epoch+1);
+ auto retry=b.commit(t,11003,0,"deposit-2","amount=5","payment.v1","ignored","event-2","ignored");assert(retry.duplicate&&retry.reply=="receipt-2");
+ // A receipt must also identify the corresponding outbox operation, not merely its event bytes.
+ sqlite3* raw=nullptr;assert(sqlite3_open_v2(db.c_str(),&raw,SQLITE_OPEN_READWRITE,nullptr)==SQLITE_OK);
+ assert(sqlite3_exec(raw,"UPDATE pb_outbox_v1 SET op_id='forged' WHERE revision=2",nullptr,nullptr,nullptr)==SQLITE_OK);
+ assert(sqlite3_close(raw)==SQLITE_OK);
+ bool mismatch=false;try{(void)b.commit(t,11004,0,"deposit-2","amount=5","payment.v1","ignored","event-2","ignored");}catch(const std::logic_error& e){mismatch=std::string(e.what()).find("outbox event")!=std::string::npos;}assert(mismatch);
+ assert(b.snapshot(key).revision==2);}
  std::filesystem::remove_all(dir);
 }
