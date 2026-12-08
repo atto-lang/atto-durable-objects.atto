@@ -16,7 +16,20 @@ const validId = v => typeof v === 'string' && v.length>=1 && v.length<=64 && !/[
 const validEpoch = v => Number.isSafeInteger(v) && v > 0 && v <= 0x7fffffff;
 const LIMIT = 64;
 const MAX_BATCH = 8;
-const requestDigest = (stream,id,deltas) => hash(['atto-journal-command-batch-v2',stream,id,'counter.delta.v1',deltas]);
+// v1 stores whole units. v2 stores thousandths, but this bounded reducer
+// admits only lossless whole-unit conversion. Neither format rewrites history.
+const upcast = (version,raw) => {
+  if(!Number.isSafeInteger(raw))throw Error('invalid event payload');
+  if(version===1 && Math.abs(raw)<=1000)return raw;
+  if(version===2 && Math.abs(raw)<=1000000 && raw%1000===0)return raw/1000;
+  throw Error('unsupported schema or nonintegral event');
+};
+const eventDigest = (stream,seq,epoch,id,version,raw,previous) => version===1
+  ? digest(stream,seq,epoch,id,raw,previous)
+  : hash(['atto-journal-event-v2',stream,seq,epoch,id,'counter.delta.v2',raw,previous]);
+const requestDigest = (stream,id,events) => events.every(e=>e[0]===1)
+  ? hash(['atto-journal-command-batch-v2',stream,id,'counter.delta.v1',events.map(e=>e[1])])
+  : hash(['atto-journal-command-versioned-v3',stream,id,events]);
 
 class Journal {
   constructor(path) {
@@ -25,12 +38,12 @@ class Journal {
     try {
       const version=this.db.prepare('PRAGMA user_version').get().user_version;
       const tables=this.db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").get().n;
-      if(version!==2 && (version!==0 || tables!==0)) throw Error('unsupported journal schema; explicit migration required');
+      if(version!==3 && (version!==0 || tables!==0)) throw Error('unsupported journal schema; explicit migration required');
       this.db.exec(`PRAGMA foreign_keys=ON;
       CREATE TABLE IF NOT EXISTS streams(id TEXT PRIMARY KEY, epoch INTEGER NOT NULL CHECK(epoch>0), revision INTEGER NOT NULL CHECK(revision>=0), head TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS events(stream TEXT NOT NULL REFERENCES streams(id), seq INTEGER NOT NULL CHECK(seq>0), epoch INTEGER NOT NULL, op TEXT NOT NULL, delta INTEGER NOT NULL, previous TEXT NOT NULL, digest TEXT NOT NULL, PRIMARY KEY(stream,seq));
+      CREATE TABLE IF NOT EXISTS events(stream TEXT NOT NULL REFERENCES streams(id), seq INTEGER NOT NULL CHECK(seq>0), epoch INTEGER NOT NULL, op TEXT NOT NULL, delta INTEGER NOT NULL, previous TEXT NOT NULL, digest TEXT NOT NULL, schema_version INTEGER NOT NULL, PRIMARY KEY(stream,seq));
       CREATE TABLE IF NOT EXISTS receipts(stream TEXT NOT NULL, op TEXT NOT NULL, request TEXT NOT NULL, first_seq INTEGER NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY(stream,op), FOREIGN KEY(stream,first_seq) REFERENCES events(stream,seq), FOREIGN KEY(stream,seq) REFERENCES events(stream,seq));
-      CREATE TABLE IF NOT EXISTS outbox(stream TEXT NOT NULL, op TEXT NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY(stream,seq), FOREIGN KEY(stream,seq) REFERENCES events(stream,seq)); PRAGMA user_version=2;`);
+      CREATE TABLE IF NOT EXISTS outbox(stream TEXT NOT NULL, op TEXT NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY(stream,seq), FOREIGN KEY(stream,seq) REFERENCES events(stream,seq)); PRAGMA user_version=3;`);
       this.db.exec('COMMIT');
       this.db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON');
     } catch(e) {try {this.db.exec('ROLLBACK');} catch {} this.db.close();throw e;}
@@ -48,10 +61,14 @@ class Journal {
   }
   appendBatch(stream, epoch, revision, id, deltas, fault = null) {
     if (!validId(stream) || !validId(id) || !validEpoch(epoch) || !Number.isSafeInteger(revision) || revision < 0 || revision > LIMIT || !Array.isArray(deltas) || deltas.length<1 || deltas.length>MAX_BATCH) return {status:'INVALID'};
-    // Array.from makes sparse slots explicit; never silently skip an event.
-    deltas=Array.from(deltas);
-    if(!deltas.every(delta=>Number.isSafeInteger(delta)&&Math.abs(delta)<=1000))return {status:'INVALID'};
-    const request=requestDigest(stream,id,deltas);
+    return this.appendVersionedBatch(stream,epoch,revision,id,Array.from(deltas,delta=>[1,delta]),fault);
+  }
+  appendVersionedBatch(stream,epoch,revision,id,events,fault=null) {
+    if(!validId(stream)||!validId(id)||!validEpoch(epoch)||!Number.isSafeInteger(revision)||revision<0||revision>LIMIT||!Array.isArray(events)||events.length<1||events.length>MAX_BATCH)return {status:'INVALID'};
+    // Copy primitive fields before validation/use. Sparse or noncanonical inputs fail closed.
+    events=Array.from(events,e=>Array.isArray(e)&&e.length===2?[e[0],e[1]]:null);
+    try{for(const e of events){if(!e)throw Error('bad event');upcast(e[0],e[1]);}}catch{return {status:'INVALID'};}
+    const request=requestDigest(stream,id,events);
     // BEGIN failure is known not to have started this transaction. Never
     // translate a post-BEGIN commit error into a definite non-commit.
     try { this.db.exec('BEGIN IMMEDIATE'); } catch(e) {
@@ -70,12 +87,12 @@ class Journal {
         this.db.exec('ROLLBACK'); return {status:'DUPLICATE',seq:prior.seq};
       }
       if(s.revision!==revision) return finish('REVISION');
-      if(deltas.length>LIMIT-revision) return finish('LIMIT');
+      if(events.length>LIMIT-revision) return finish('LIMIT');
       let seq=revision, head=s.head;
-      for(const delta of deltas){
+      for(const [version,raw] of events){
         seq++;
-        const next=digest(stream,seq,epoch,id,delta,head);
-        this.db.prepare('INSERT INTO events VALUES(?,?,?,?,?,?,?)').run(stream,seq,epoch,id,delta,head,next);
+        const next=eventDigest(stream,seq,epoch,id,version,raw,head);
+        this.db.prepare('INSERT INTO events VALUES(?,?,?,?,?,?,?,?)').run(stream,seq,epoch,id,raw,head,next,version);
         this.db.prepare('INSERT INTO outbox VALUES(?,?,?)').run(stream,id,seq);
         head=next;
         if(fault==='mid-batch' && seq===revision+1)process.kill(process.pid,'SIGKILL');
@@ -103,19 +120,20 @@ class Journal {
     let previous=genesis(stream), value=0, lastEpoch=0, receiptIndex=0, batch=[];
     const seen=new Set();
     for(const [i,e] of rows.entries()) {
-      if(e.seq!==i+1 || !validEpoch(e.epoch) || e.epoch<lastEpoch || e.epoch>s.epoch || !validId(e.op) || !Number.isSafeInteger(e.delta) || Math.abs(e.delta)>1000 || e.previous!==previous || e.digest!==digest(stream,e.seq,e.epoch,e.op,e.delta,previous)) throw Error('corrupt history');
+      if(e.seq!==i+1 || !validEpoch(e.epoch) || e.epoch<lastEpoch || e.epoch>s.epoch || !validId(e.op) || e.previous!==previous || e.digest!==eventDigest(stream,e.seq,e.epoch,e.op,e.schema_version,e.delta,previous)) throw Error('corrupt history');
       const receipt=receipts[receiptIndex], effect=outbox[i];
       if(!receipt || receipt.op!==e.op || !Number.isSafeInteger(receipt.first_seq) || !Number.isSafeInteger(receipt.seq) || receipt.seq<e.seq || receipt.seq>rows.length || effect.seq!==e.seq || effect.op!==e.op) throw Error('corrupt receipt or effect');
       if(batch.length===0){
         if(seen.has(e.op)||receipt.first_seq!==e.seq||receipt.seq-receipt.first_seq>=MAX_BATCH)throw Error('corrupt batch boundary');
         seen.add(e.op);
       } else if(e.epoch!==lastEpoch)throw Error('corrupt batch epoch');
-      batch.push(e.delta);
+      const decoded=upcast(e.schema_version,e.delta);
+      batch.push([e.schema_version,e.delta]);
       if(receipt.seq===e.seq){
         if(receipt.request!==requestDigest(stream,e.op,batch))throw Error('corrupt receipt or effect');
         receiptIndex++;batch=[];
       }
-      previous=e.digest; lastEpoch=e.epoch; value+=e.delta;
+      previous=e.digest; lastEpoch=e.epoch; value+=decoded;
     }
     if(batch.length!==0||receiptIndex!==receipts.length)throw Error('missing receipt or effect');
     if(previous!==s.head) throw Error('invalid head digest');
@@ -332,6 +350,48 @@ if(process.argv[2]==='race-child') {
   test('legacy unversioned storage is rejected without implicit migration',()=>{
     const dir=mkdtempSync(join(tmpdir(),'atto-legacy-'));const path=join(dir,'journal.db');
     try{const db=new DatabaseSync(path);db.exec('CREATE TABLE streams(id TEXT PRIMARY KEY)');db.close();
+      assert.throws(()=>new Journal(path),/explicit migration required/);
+    }finally{rmSync(dir,{recursive:true,force:true});}
+  });
+
+  test('mixed schema replay preserves original bytes and historical v1 digests',()=>withJournal((j,path,reopen)=>{
+    j.installEpoch('s',1);
+    assert.equal(j.append('s',1,0,'old',7).status,'COMMITTED');
+    const old=j.db.prepare('SELECT * FROM events WHERE stream=? AND seq=1').get('s');
+    assert.equal(old.digest,digest('s',1,1,'old',7,genesis('s')));
+    const originalReceipt=j.db.prepare('SELECT request FROM receipts WHERE stream=? AND op=?').get('s','old').request;
+    assert.equal(originalReceipt,hash(['atto-journal-command-batch-v2','s','old','counter.delta.v1',[7]]));
+    assert.equal(j.appendVersionedBatch('s',1,1,'mixed',[[2,-2000],[1,4],[2,1000]]).status,'COMMITTED');
+    j=reopen();assert.deepEqual(j.recover('s'),{value:10,revision:4});
+    assert.deepEqual(j.db.prepare('SELECT * FROM events WHERE stream=? AND seq=1').get('s'),old);
+    assert.equal(j.append('s',1,0,'old',7).status,'DUPLICATE');
+    assert.equal(j.appendVersionedBatch('s',1,1,'mixed',[[2,-2000],[1,4],[2,1000]]).status,'DUPLICATE');
+    assert.equal(j.appendVersionedBatch('s',1,1,'mixed',[[1,-2],[1,4],[2,1000]]).status,'CONFLICT');
+  }));
+  test('unknown schemas and lossy upcasts fail before any write',()=>withJournal(j=>{
+    j.installEpoch('s',1);
+    for(const events of [[[3,1]],[[2,1001]],[[2,1001000]],[[1,1001]],[[1,1.5]],[[1,NaN]],Array(2),[[1,2,3]],[['1',1]]]){
+      assert.equal(j.appendVersionedBatch('s',1,0,'a',events).status,'INVALID');
+    }
+    assert.deepEqual(j.counts('s'),[0,0,0]);
+  }));
+  test('schema substitution is rejected even if decoded value is unchanged',()=>withJournal(j=>{
+    j.installEpoch('s',1);j.append('s',1,0,'a',7);
+    j.db.prepare('UPDATE events SET schema_version=2,delta=7000 WHERE stream=?').run('s');
+    assert.throws(()=>j.recover('s'),/corrupt history/);
+    assert.equal(j.append('s',1,1,'b',1).status,'CORRUPT');
+  }));
+  test('unknown persisted schema fails even with recomputed event digest',()=>withJournal(j=>{
+    j.installEpoch('s',1);j.append('s',1,0,'a',7);
+    const forged=eventDigest('s',1,1,'a',99,7,genesis('s'));
+    j.db.prepare('UPDATE events SET schema_version=99,digest=? WHERE stream=?').run(forged,'s');
+    j.db.prepare('UPDATE streams SET head=? WHERE id=?').run(forged,'s');
+    assert.throws(()=>j.recover('s'),/unsupported schema/);
+    assert.equal(j.append('s',1,1,'b',1).status,'CORRUPT');
+  }));
+  test('existing storage v2 requires explicit migration',()=>{
+    const dir=mkdtempSync(join(tmpdir(),'atto-v2-'));const path=join(dir,'journal.db');
+    try{const db=new DatabaseSync(path);db.exec('PRAGMA user_version=2');db.close();
       assert.throws(()=>new Journal(path),/explicit migration required/);
     }finally{rmSync(dir,{recursive:true,force:true});}
   });
