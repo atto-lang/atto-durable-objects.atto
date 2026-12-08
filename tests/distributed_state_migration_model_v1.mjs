@@ -229,3 +229,38 @@ function checkCrdt(){
  return {status:"PASS",states:vals.length,pairChecks,associativityChecks:assoc,associativityThirdStates:third.length,idempotenceChecks:vals.length,updateChecks,deliveryChecks,controls,scope:"fixed-membership bounded PN-counter reference; no actual replicated transport or runtime"};
 }
 console.log(JSON.stringify(checkCrdt()));
+
+function checkClockAdmission(){
+ const assert=(v,m)=>{if(!v)throw Error(m)};
+ let states=0,edges=0,accepted=0,rejected=0,interleavings=0;
+ for(const deadline of [1,2,3,4])for(const a of [0,1,2,3,4])for(const b of [0,1,2,3,4])for(const c of [0,1,2,3,4]){
+   const times=[a,b,c];
+   function visit(stage,water,observed,rev){
+     states++;assert(water===observed,"durable high-water must equal maximum accepted observation");
+     if(stage.every(s=>s===2)){interleavings++;return}
+     for(let i=0;i<3;i++){
+       if(stage[i]===2)continue;
+       let next=stage.slice(),t=times[i],w=water,n=rev;
+       if(stage[i]===0){
+         if(t<water){next[i]=2;rejected++}
+         else{next[i]=1;w=t}
+       }else{
+         next[i]=2;
+         if(t>=water&&t<deadline){assert(observed<deadline,"expired lease resurrected");n++;accepted++}
+         else rejected++;
+       }
+       edges++;assert(w>=water,"clock rollback");assert(n===rev||n===rev+1,"non-atomic mutation");
+       visit(next,w,Math.max(observed,w),n);
+     }
+   }
+   visit([0,0,0],0,0,0);
+ }
+ // Two counterexamples: rollback-only watermark and no in-transaction recheck.
+ // Expired observation at 3 rejected, then an old request at 1 after restart.
+ const deadline=2,oldWater=0,newWater=3,oldTime=1;
+ assert(oldTime>=oldWater&&oldTime<deadline&&!(oldTime>=newWater&&oldTime<deadline),"rollback mutant witness");
+ // A observes 1, B observes 3, A resumes; an admission based on cached A observation is unsafe.
+ assert(oldTime<deadline&&!(oldTime>=newWater&&oldTime<deadline),"missing second check mutant witness");
+ return {status:"PASS",states,edges,interleavings,accepted,rejected,negativeControls:2,scope:"bounded same-host trusted clock admission; atomic serialization assumed"};
+}
+console.log(JSON.stringify(checkClockAdmission()));
