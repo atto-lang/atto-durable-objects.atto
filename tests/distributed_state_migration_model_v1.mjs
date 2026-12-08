@@ -84,3 +84,82 @@ function run(){
  return {status:"PASS",statesDiscovered:seen.size,statesExpanded:states,transitions,commandCases,migrationCases,certificateRejectionChecks:states*5,defectiveControls:mutants,depths,scope:"bounded atomic reference, NOT Raft, real storage, or compiled guest evidence"};
 }
 console.log(JSON.stringify(run()));
+
+function checkHistories(){
+ // Atomic counter/receipt reference; a pending request may or may not have taken effect.
+ // Real time order is response-before-invocation, NOT reply order.
+ const assert=(v,m)=>{if(!v)throw Error(m)};
+ function linearizable(h){
+   const candidates=h.filter(o=>o.inv!==undefined);
+   function search(remaining,state,receipts){
+     if(!remaining.some(o=>o.ret!==undefined))return true;
+     for(const o of remaining){
+       if(remaining.some(p=>p!==o&&p.ret!==undefined&&p.ret<o.inv))continue;
+       const rest=remaining.filter(p=>p!==o);
+       let next=state, rs={...receipts}, result;
+       if(o.kind==="read")result=state;
+       else if(Object.hasOwn(rs,o.id))result=rs[o.id].delta===o.delta?rs[o.id].result:"conflict";
+       else{next+=o.delta;result=next;rs[o.id]={delta:o.delta,result};}
+       if(o.ret!==undefined&&o.result!==result)continue;
+       if(search(rest,next,rs))return true;
+     }
+     return false;
+   }
+   return search(candidates,0,{});
+ }
+ let histories=0,pendingHistories=0,completedHistories=0,leaves=0;
+ for(const ids of [["x","x"],["x","y"]])for(const d1 of [-1,1])for(const d2 of [-1,1]){
+   const ops=[{kind:"write",id:ids[0],delta:d1},{kind:"write",id:ids[1],delta:d2},{kind:"read"}];
+   function explore(stage,h,s,receipts,clock){
+     if(stage.every(x=>x===3)){
+       leaves++;histories++;if(h.some(o=>o.ret===undefined))pendingHistories++;else completedHistories++;
+       assert(linearizable(h),"atomic reference emitted non-linearizable history");return;
+     }
+     for(let i=0;i<3;i++){
+       const st=stage[i],o=ops[i];
+       if(st===3)continue;
+       const advance=(newStage,newHistory,newState,newReceipts)=>{
+         const p=stage.slice();p[i]=newStage;
+         explore(p,newHistory,newState,newReceipts,clock+1);
+       };
+       const set=changes=>h.map((x,j)=>j===i?{...x,...changes}:x);
+       if(st===0)advance(1,set({inv:clock}),s,receipts);
+       if(st===1){
+         // Crash/loss before the atomic point: pending invocation, no mutation.
+         advance(3,h,s,receipts);
+         let next=s,rs={...receipts},result;
+         if(o.kind==="read")result=s;
+         else if(Object.hasOwn(rs,o.id))result=rs[o.id].delta===o.delta?rs[o.id].result:"conflict";
+         else{next+=o.delta;result=next;rs[o.id]={delta:o.delta,result};}
+         advance(2,set({observed:result}),next,rs);
+       }
+       if(st===2){
+         // Lost reply after atomic publication.
+         advance(3,h,s,receipts);
+         advance(3,set({ret:clock,result:h[i].observed}),s,receipts);
+       }
+     }
+   }
+   explore([0,0,0],ops,0,{},0);
+ }
+ const w=(id,delta,inv,ret,result)=>({kind:"write",id,delta,inv,ret,result});
+ const r=(inv,ret,result)=>({kind:"read",inv,ret,result});
+ const positives=[
+   [w("x",1,0,undefined,undefined),r(2,3,1)],
+   [w("x",1,0,undefined,undefined),r(2,3,0)],
+   [w("x",1,0,4,1),r(1,2,0)],
+   [w("x",1,0,4,1),w("x",1,1,3,1),r(5,6,1)]
+ ];
+ const negatives=[
+   [w("x",1,0,1,1),r(2,3,0)],
+   [r(0,1,1)],
+   [w("x",1,0,1,1),w("x",1,2,3,2),r(4,5,2)],
+   [w("x",1,0,1,1),w("x",-1,2,3,0)],
+   [w("x",1,0,1,1),w("y",1,2,3,1)],
+   [w("x",1,2,3,1),r(0,1,1)]
+ ];
+ for(const h of positives)assert(linearizable(h),"valid control rejected");
+ for(const h of negatives)assert(!linearizable(h),"invalid control accepted");
+ return {status:"PASS",histories,pendingHistories,completedHistories,positiveControls:positives.length,negativeControls:negatives.length,scope:"bounded 3-operation atomic-reference histories, not runtime or network evidence"};
+}
+console.log(JSON.stringify(checkHistories()));
