@@ -163,3 +163,69 @@ function checkHistories(){
  return {status:"PASS",histories,pendingHistories,completedHistories,positiveControls:positives.length,negativeControls:negatives.length,scope:"bounded 3-operation atomic-reference histories, not runtime or network evidence"};
 }
 console.log(JSON.stringify(checkHistories()));
+
+function checkCrdt(){
+ // State-based PN-counter for fixed authenticated members, single writer per component.
+ // Membership epoch is not an ownership lease. No consensus/financial invariant claims.
+ const assert=(v,m)=>{if(!v)throw Error(m)};
+ const members=["a","b","c"],scope="cluster/tenant/actor/incarnation-1",config=1,limit=2;
+ const state=(p=[0,0,0],n=[0,0,0])=>({scope,config,p,n});
+ const valid=s=>s&&s.scope===scope&&s.config===config&&[s.p,s.n].every(v=>Array.isArray(v)&&v.length===3&&v.every(x=>Number.isSafeInteger(x)&&x>=0&&x<=limit));
+ const join=(a,b)=>{
+   if(!valid(a)||!valid(b))return null;
+   return state(a.p.map((x,i)=>Math.max(x,b.p[i])),a.n.map((x,i)=>Math.max(x,b.n[i])));
+ };
+ const eq=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
+ const value=s=>s.p.reduce((a,b)=>a+b,0)-s.n.reduce((a,b)=>a+b,0);
+ const update=(s,member,sign)=>{
+   if(!valid(s)||!members.includes(member)||![1,-1].includes(sign))return null;
+   const i=members.indexOf(member),v=(sign===1?s.p:s.n).slice();
+   if(v[i]===limit)return null;
+   v[i]++;
+   return sign===1?state(v,s.n.slice()):state(s.p.slice(),v);
+ };
+ const vals=[];
+ for(let k=0;k<3**6;k++){
+   let q=k;const v=[];
+   for(let i=0;i<6;i++){v.push(q%3);q=Math.floor(q/3)}
+   vals.push(state(v.slice(0,3),v.slice(3)));
+ }
+ let pairChecks=0,assoc=0,updateChecks=0,deliveryChecks=0,controls=0;
+ for(const a of vals){
+   assert(eq(join(a,a),a),"idempotence");
+   for(const b of vals){
+     const ab=join(a,b);
+     assert(eq(ab,join(b,a)),"commutativity");
+     assert(eq(join(ab,a),ab)&&eq(join(ab,b),ab),"inflation/absorption");
+     pairChecks++;
+   }
+   for(const m of members)for(const sign of [-1,1]){
+     const t=update(a,m,sign),i=members.indexOf(m),v=sign===1?a.p:a.n;
+     if(v[i]===limit)assert(t===null,"counter exhaustion");
+     else{assert(t&&value(t)===value(a)+sign&&eq(join(a,t),t),"local monotonic update");}
+     updateChecks++;
+   }
+ }
+ // Full associativity over every possible pair and 9 extremal third states.
+ const third=[state(),state([2,2,2],[2,2,2]),state([2,2,2]),state([0,0,0],[2,2,2]),state([2,0,0],[0,2,0]),state([0,2,0],[0,0,2]),state([0,0,2],[2,0,0]),state([1,1,1],[1,1,1]),state([0,1,2],[2,1,0])];
+ for(const a of vals)for(const b of vals)for(const c of third){assert(eq(join(join(a,b),c),join(a,join(b,c))),"associativity");assoc++}
+ // Every partition's component is authored only by its designated writer.
+ // Reordering and duplicate delivery of all three terminal states converge.
+ const perms=[[0,1,2],[0,2,1],[1,0,2],[1,2,0],[2,0,1],[2,1,0]];
+ for(let k=0;k<3**6;k++){
+   let q=k;const local=members.map((_,i)=>{const p=[0,0,0],n=[0,0,0];p[i]=q%3;q=Math.floor(q/3);n[i]=q%3;q=Math.floor(q/3);return state(p,n)});
+   const target=local.reduce(join,state());
+   for(const order of perms){let r=state();for(const i of order){r=join(r,local[i]);r=join(r,local[i]);}
+     assert(eq(r,target)&&value(r)===local.reduce((sum,x)=>sum+value(x),0),"convergence after partition");deliveryChecks++;}
+ }
+ const a=state([1,0,0]),b=state([0,1,0]);
+ assert(join(a,{...b,scope:"other"})===null,"foreign incarnation");controls++;
+ assert(join(a,{...b,config:0})===null,"stale membership");controls++;
+ assert(join(a,state([3,0,0]))===null,"oversize counter");controls++;
+ assert(join(a,state([1.1,0,0]))===null,"fractional counter");controls++;
+ assert(join(a,state([1,0]))===null,"malformed vector");controls++;
+ assert(value(join(a,a))===1&&value(a)+value(a)===2,"sum mutant overcounts duplicate");controls++;
+ assert(value(join(a,b))===2&&value(b)===1,"overwrite mutant loses partition update");controls++;
+ return {status:"PASS",states:vals.length,pairChecks,associativityChecks:assoc,associativityThirdStates:third.length,idempotenceChecks:vals.length,updateChecks,deliveryChecks,controls,scope:"fixed-membership bounded PN-counter reference; no actual replicated transport or runtime"};
+}
+console.log(JSON.stringify(checkCrdt()));
