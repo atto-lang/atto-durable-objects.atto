@@ -28,3 +28,5 @@ python3 -B tests/supervisor_rotation_model.py
 python3 -B tests/emergency_recovery_model.py
 
 python3 -B tests/admin_receipt_model.py
+
+python3 -B tests/admin_expiry_model.py

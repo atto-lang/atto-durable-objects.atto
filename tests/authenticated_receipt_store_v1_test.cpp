@@ -9,6 +9,10 @@
 using namespace ores::durable::crdt_v1;
 namespace ores::durable::crdt_v1 {
 struct AuthenticatedReceiptTestAccessV1 {
+ static I timed_takeover(const std::string& l,const std::string& a,const AuthKeyV1& k,const TakeoverPermitV1& p,I now,void(*hook)(int)=nullptr){return AuthenticatedReceiptStoreV1::takeover_impl(l,a,"actor/i1",1,0,k,p,hook,now);}
+ static I timed_rotation(const std::string& a,const SupervisorRotationV1& p,I now){return AuthenticatedReceiptStoreV1::rotate_impl(a,"actor/i1",1,0,p,nullptr,now);}
+ static I timed_membership(const std::string& a,const RecoveryRotationV1& p,I now){return AuthenticatedReceiptStoreV1::rotate_recovery_impl(a,"actor/i1",1,0,p,nullptr,now);}
+ static I timed_emergency(const std::string& a,const EmergencyRecoveryV1& p,I now){return AuthenticatedReceiptStoreV1::emergency_impl(a,"actor/i1",1,0,p,nullptr,now);}
  static void membership_crash(const std::string& a,const RecoveryRotationV1& permit,int point){
   if(point==0)AuthenticatedReceiptStoreV1::rotate_recovery_impl(a,"actor/i1",1,0,permit,[](int p){if(p==0)_exit(70);});
   if(point==1)AuthenticatedReceiptStoreV1::rotate_recovery_impl(a,"actor/i1",1,0,permit,[](int p){if(p==1)_exit(71);});
@@ -30,6 +34,8 @@ struct AuthenticatedReceiptTestAccessV1 {
 }
 namespace {
 using Base=AuthenticatedReceiptStoreV1;
+const I fixture_now=std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+const AdminWindowV1 fixture_window{fixture_now-60,fixture_now+600};
 // Public deterministic TEST keys and capabilities; production must use CSPRNG.
 WriterCapabilityV1 token(I e){WriterCapabilityV1 k{};for(size_t i=0;i<8;++i)k[i]=static_cast<unsigned char>(static_cast<std::uint64_t>(e)>>(8*i));k[31]=0x99;return k;}
 std::string instance(const std::string& path){std::array<unsigned char,32> bytes{};unsigned int n=0;assert(EVP_Digest(path.data(),path.size(),bytes.data(),&n,EVP_sha256(),nullptr)==1&&n==32);const char* hex="0123456789abcdef";std::string result;for(auto b:bytes){result+=hex[b>>4];result+=hex[b&15];}return result;}
@@ -38,17 +44,17 @@ Pkey signing_key(int which=0){SupervisorPublicV1 seed{};seed[0]=static_cast<unsi
 SupervisorPublicV1 public_key(int which=0){auto k=signing_key(which);SupervisorPublicV1 pub{};size_t n=pub.size();assert(k&&EVP_PKEY_get_raw_public_key(k.get(),pub.data(),&n)==1&&n==pub.size());return pub;}
 SupervisorSignatureV1 sign(const std::string& msg,int which){auto k=signing_key(which);SupervisorSignatureV1 sig{};std::unique_ptr<EVP_MD_CTX,decltype(&EVP_MD_CTX_free)> ctx(EVP_MD_CTX_new(),EVP_MD_CTX_free);size_t n=sig.size();assert(k&&ctx&&EVP_DigestSignInit(ctx.get(),nullptr,nullptr,nullptr,k.get())==1&&EVP_DigestSign(ctx.get(),sig.data(),&n,reinterpret_cast<const unsigned char*>(msg.data()),msg.size())==1&&n==sig.size());return sig;}
 TakeoverPermitV1 permit(const std::string& ap,const std::string& scope,I config,I writer,I e,const WriterCapabilityV1& next,int signer=0,I generation=1){
- TakeoverPermitV1 p{instance(ap),e,Base::capability_digest(next),generation,{}};p.signature=sign(Base::permit_message(scope,config,writer,p),signer);return p;
+ TakeoverPermitV1 p{instance(ap),e,Base::capability_digest(next),generation,{}};p.window=fixture_window;p.signature=sign(Base::permit_message(scope,config,writer,p),signer);return p;
 }
 SupervisorRotationV1 rotation(const std::string& ap,I generation,int old_signer,int next_signer,const std::string& scope="actor/i1"){
- SupervisorRotationV1 p{instance(ap),generation,public_key(next_signer),{}, {}};auto msg=Base::rotation_message(scope,1,0,p);p.current_signature=sign(msg,old_signer);p.next_signature=sign(msg,next_signer);return p;
+ SupervisorRotationV1 p{instance(ap),generation,public_key(next_signer),{}, {}};p.window=fixture_window;auto msg=Base::rotation_message(scope,1,0,p);p.current_signature=sign(msg,old_signer);p.next_signature=sign(msg,next_signer);return p;
 }
 EmergencyRecoveryV1 recovery(const std::string& ap,I generation,I epoch,int next_signer,I next_token,I first=0,I second=1,const std::string& scope="actor/i1"){
  EmergencyRecoveryV1 p{instance(ap),generation,epoch,public_key(next_signer),Base::capability_digest(token(next_token)),{}, {}};
- auto msg=Base::recovery_message(scope,1,0,p);p.next_signature=sign(msg,next_signer);p.approvals={RecoveryApprovalV1{first,sign(msg,10+static_cast<int>(first))},RecoveryApprovalV1{second,sign(msg,10+static_cast<int>(second))}};return p;
+ p.window=fixture_window;auto msg=Base::recovery_message(scope,1,0,p);p.next_signature=sign(msg,next_signer);p.approvals={RecoveryApprovalV1{first,sign(msg,10+static_cast<int>(first))},RecoveryApprovalV1{second,sign(msg,10+static_cast<int>(second))}};return p;
 }
 RecoveryRotationV1 membership(const std::string& ap,I gen,I slot,int next,int first=0,int second=1,int first_key=10,int second_key=11){
- RecoveryRotationV1 p{instance(ap),gen,slot,public_key(next),{}, {}};auto msg=Base::recovery_rotation_message("actor/i1",1,0,p);p.next_signature=sign(msg,next);p.approvals={RecoveryApprovalV1{first,sign(msg,first_key)},RecoveryApprovalV1{second,sign(msg,second_key)}};return p;
+ RecoveryRotationV1 p{instance(ap),gen,slot,public_key(next),{}, {}};p.window=fixture_window;auto msg=Base::recovery_rotation_message("actor/i1",1,0,p);p.next_signature=sign(msg,next);p.approvals={RecoveryApprovalV1{first,sign(msg,first_key)},RecoveryApprovalV1{second,sign(msg,second_key)}};return p;
 }
 struct S:Base {
  S(const std::string& l,const std::string& a,const std::string& scope,I c,I w,const AuthKeyV1& k,I e):Base(l,a,scope,c,w,k,e,token(e)){}
@@ -293,6 +299,33 @@ int main(){
  reject([&]{Base::admin_status(aa,"actor/i1",1,0,instance(aa),"bad");},"invalid admin receipt id");
  {Db d(aa,false);Stmt q(d,"SELECT count(*) FROM admin_receipts");assert(q.row()&&q.get(0)==4);}
  {Db d(aa,false);d.exec("UPDATE admin_receipts SET epoch=99 WHERE kind=2");}reject([&]{(void)status(sr);},"future admin receipt");
+ }
+ // Expiry, rollback and takeover-specific administrative receipt crash tests.
+ {
+ using Access=AuthenticatedReceiptTestAccessV1;
+ const auto xl=dir+"/expiry-l",xa=dir+"/expiry-a";S::provision(xl,xa,"actor/i1",1,0,key());
+ auto tp=permit(xa,"actor/i1",1,0,1,token(2));tp.window={100,110};tp.signature=sign(Base::permit_message("actor/i1",1,0,tp),0);
+ const auto lookup=[&]{return Base::admin_status(xa,"actor/i1",1,0,instance(xa),Base::admin_id("actor/i1",1,0,tp));};
+ reject([&]{Access::timed_takeover(xl,xa,key(),tp,99);},"administrative permit not yet valid");assert(!lookup());
+ auto tampered=tp;tampered.window.expires=111;reject([&]{Access::timed_takeover(xl,xa,key(),tampered,100);},"takeover authorization denied");
+ for(int point=0;point<2;++point){pid_t p=fork();assert(p>=0);if(!p){try{if(point==0)Access::timed_takeover(xl,xa,key(),tp,100,[](int q){if(q==0)_exit(80);});else Access::timed_takeover(xl,xa,key(),tp,109,[](int q){if(q==1)_exit(81);});_exit(98);}catch(...){_exit(99);}}int st=0;assert(waitpid(p,&st,0)==p&&WIFEXITED(st)&&WEXITSTATUS(st)==80+point);assert(static_cast<bool>(lookup())==(point==1));
+  Db d(xa,false);Stmt q(d,"SELECT epoch FROM anchor_head");assert(q.row()&&q.get(0)==1+point);}
+ assert(lookup()->result==2);
+ reject([&]{Access::timed_takeover(xl,xa,key(),tp,110);},"administrative permit expired");
+ reject([&]{Access::timed_takeover(xl,xa,key(),tp,109);},"administrative clock rollback");assert(lookup()->result==2);
+ auto rp=rotation(xa,1,0,1);rp.window={100,110};auto rm=Base::rotation_message("actor/i1",1,0,rp);rp.current_signature=sign(rm,0);rp.next_signature=sign(rm,1);
+ reject([&]{Access::timed_rotation(xa,rp,110);},"administrative permit expired");
+ // The rotation is otherwise authorized and has not committed: rollback must not revive it.
+ reject([&]{Access::timed_rotation(xa,rp,109);},"administrative clock rollback");
+ assert(!Base::admin_status(xa,"actor/i1",1,0,instance(xa),Base::admin_id("actor/i1",1,0,rp)));
+ auto mp=membership(xa,1,0,13);mp.window={100,110};auto mm=Base::recovery_rotation_message("actor/i1",1,0,mp);mp.next_signature=sign(mm,13);mp.approvals={RecoveryApprovalV1{0,sign(mm,10)},RecoveryApprovalV1{1,sign(mm,11)}};
+ reject([&]{Access::timed_membership(xa,mp,110);},"administrative permit expired");
+ auto ep=recovery(xa,1,2,1,3);ep.window={100,110};auto em=Base::recovery_message("actor/i1",1,0,ep);ep.next_signature=sign(em,1);ep.approvals={RecoveryApprovalV1{0,sign(em,10)},RecoveryApprovalV1{1,sign(em,11)}};
+ reject([&]{Access::timed_emergency(xa,ep,120);},"administrative permit expired");
+ reject([&]{Access::timed_rotation(xa,rp,119);},"administrative clock rollback");
+ {Db d(xa,false);Stmt q(d,"SELECT watermark FROM admin_clock");assert(q.row()&&q.get(0)==120);}
+ auto invalid=tp;invalid.window={0,901};reject([&]{(void)Base::permit_message("actor/i1",1,0,invalid);},"invalid administrative window");
+ {S active(xl,xa,"actor/i1",1,0,key(),2);assert(active.read().rank==0);}
  }
  // Invalid initial trust separation is rejected.
  reject([&]{Base::provision(dir+"/bad-l",dir+"/bad-a","actor/i1",1,0,key(),token(1),instance(dir+"/bad-a"),public_key(),{public_key(10),public_key(10),public_key(12)});},"duplicate recovery key");

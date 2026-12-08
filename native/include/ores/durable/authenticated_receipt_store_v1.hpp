@@ -9,18 +9,20 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <chrono>
 
 namespace ores::durable::crdt_v1 {
 using AuthKeyV1=std::array<unsigned char,32>;
 using SupervisorPublicV1=std::array<unsigned char,32>;
 using SupervisorSignatureV1=std::array<unsigned char,64>;
 using WriterCapabilityV1=std::array<unsigned char,32>;
-struct TakeoverPermitV1 { std::string instance; I expected_epoch; std::string next_digest; I key_generation; SupervisorSignatureV1 signature; };
-struct SupervisorRotationV1 { std::string instance; I expected_generation; SupervisorPublicV1 next_key; SupervisorSignatureV1 current_signature, next_signature; };
+struct AdminWindowV1 { I not_before=0,expires=0; };
+struct TakeoverPermitV1 { std::string instance; I expected_epoch; std::string next_digest; I key_generation; SupervisorSignatureV1 signature; AdminWindowV1 window{}; };
+struct SupervisorRotationV1 { std::string instance; I expected_generation; SupervisorPublicV1 next_key; SupervisorSignatureV1 current_signature, next_signature; AdminWindowV1 window{}; };
 using RecoveryKeysV1=std::array<SupervisorPublicV1,3>;
 struct RecoveryApprovalV1 { I slot; SupervisorSignatureV1 signature; };
-struct EmergencyRecoveryV1 { std::string instance; I expected_generation,expected_epoch; SupervisorPublicV1 next_key; std::string next_digest; SupervisorSignatureV1 next_signature; std::array<RecoveryApprovalV1,2> approvals; I recovery_generation=1; };
-struct RecoveryRotationV1 { std::string instance; I expected_generation,slot; SupervisorPublicV1 next_key; SupervisorSignatureV1 next_signature; std::array<RecoveryApprovalV1,2> approvals; };
+struct EmergencyRecoveryV1 { std::string instance; I expected_generation,expected_epoch; SupervisorPublicV1 next_key; std::string next_digest; SupervisorSignatureV1 next_signature; std::array<RecoveryApprovalV1,2> approvals; I recovery_generation=1; AdminWindowV1 window{}; };
+struct RecoveryRotationV1 { std::string instance; I expected_generation,slot; SupervisorPublicV1 next_key; SupervisorSignatureV1 next_signature; std::array<RecoveryApprovalV1,2> approvals; AdminWindowV1 window{}; };
 struct SupervisorStateV1 { I generation; SupervisorPublicV1 public_key; };
 struct AuthHeadV1 { I rank; Pair pair; std::string mac; };
 struct AdminReceiptV1 { I kind,result,epoch,supervisor_generation,recovery_generation; };
@@ -51,19 +53,19 @@ class AuthenticatedReceiptStoreV1 {
  static std::string capability_digest(const WriterCapabilityV1& c){require(nonzero(c),"invalid writer capability");std::array<unsigned char,32> digest{};unsigned int n=0;require(EVP_Digest(c.data(),c.size(),digest.data(),&n,EVP_sha256(),nullptr)==1&&n==digest.size(),"capability digest failed");return hex(digest.data(),digest.size());}
  static std::string permit_message(const std::string& s,I c,I w,const TakeoverPermitV1& p){
   label(s);require(c>0&&(w==0||w==1)&&p.expected_epoch>0&&p.key_generation>0&&hex64(p.instance)&&hex64(p.next_digest),"invalid takeover permit");
-  std::string msg;field(msg,"atto.crdt.takeover.ed25519.v2");field(msg,s);u64(msg,c);u64(msg,w);field(msg,p.instance);u64(msg,p.expected_epoch);u64(msg,p.key_generation);field(msg,p.next_digest);return msg;
+  std::string msg;field(msg,"atto.crdt.takeover.ed25519.v3");field(msg,s);u64(msg,c);u64(msg,w);field(msg,p.instance);u64(msg,p.expected_epoch);u64(msg,p.key_generation);field(msg,p.next_digest);append_window(msg,p.window);return msg;
  }
  static std::string rotation_message(const std::string& s,I c,I w,const SupervisorRotationV1& p){
   label(s);require(c>0&&(w==0||w==1)&&p.expected_generation>0&&hex64(p.instance)&&nonzero(p.next_key),"invalid rotation permit");
-  std::string msg;field(msg,"atto.crdt.supervisor.rotation.ed25519.v1");field(msg,s);u64(msg,c);u64(msg,w);field(msg,p.instance);u64(msg,p.expected_generation);field(msg,key_bytes(p.next_key));return msg;
+  std::string msg;field(msg,"atto.crdt.supervisor.rotation.ed25519.v2");field(msg,s);u64(msg,c);u64(msg,w);field(msg,p.instance);u64(msg,p.expected_generation);field(msg,key_bytes(p.next_key));append_window(msg,p.window);return msg;
  }
  static std::string recovery_message(const std::string& s,I c,I w,const EmergencyRecoveryV1& p){
   label(s);require(c>0&&(w==0||w==1)&&p.expected_generation>0&&p.expected_epoch>0&&p.recovery_generation>0&&hex64(p.instance)&&hex64(p.next_digest)&&nonzero(p.next_key),"invalid recovery permit");
-  std::string msg;field(msg,"atto.crdt.emergency.recovery.ed25519.v2");field(msg,s);u64(msg,c);u64(msg,w);field(msg,p.instance);u64(msg,p.expected_generation);u64(msg,p.expected_epoch);u64(msg,p.recovery_generation);field(msg,key_bytes(p.next_key));field(msg,p.next_digest);return msg;
+  std::string msg;field(msg,"atto.crdt.emergency.recovery.ed25519.v3");field(msg,s);u64(msg,c);u64(msg,w);field(msg,p.instance);u64(msg,p.expected_generation);u64(msg,p.expected_epoch);u64(msg,p.recovery_generation);field(msg,key_bytes(p.next_key));field(msg,p.next_digest);append_window(msg,p.window);return msg;
  }
  static std::string recovery_rotation_message(const std::string& s,I c,I w,const RecoveryRotationV1& p){
   label(s);require(c>0&&(w==0||w==1)&&p.expected_generation>0&&p.slot>=0&&p.slot<3&&hex64(p.instance)&&nonzero(p.next_key),"invalid recovery rotation permit");
-  std::string msg;field(msg,"atto.crdt.recovery.rotation.ed25519.v1");field(msg,s);u64(msg,c);u64(msg,w);field(msg,p.instance);u64(msg,p.expected_generation);u64(msg,p.slot);field(msg,key_bytes(p.next_key));return msg;
+  std::string msg;field(msg,"atto.crdt.recovery.rotation.ed25519.v2");field(msg,s);u64(msg,c);u64(msg,w);field(msg,p.instance);u64(msg,p.expected_generation);u64(msg,p.slot);field(msg,key_bytes(p.next_key));append_window(msg,p.window);return msg;
  }
  // Exact signed-request digest, not a reusable authorization token.
  static std::string admin_id(const std::string& s,I c,I w,const TakeoverPermitV1& p){auto msg=permit_message(s,c,w,p);append_signature(msg,p.signature);return admin_digest(msg);}
@@ -71,6 +73,27 @@ class AuthenticatedReceiptStoreV1 {
  static std::string admin_id(const std::string& s,I c,I w,const EmergencyRecoveryV1& p){auto msg=recovery_message(s,c,w,p);append_signature(msg,p.next_signature);append_approvals(msg,p.approvals);return admin_digest(msg);}
  static std::string admin_id(const std::string& s,I c,I w,const RecoveryRotationV1& p){auto msg=recovery_rotation_message(s,c,w,p);append_signature(msg,p.next_signature);append_approvals(msg,p.approvals);return admin_digest(msg);}
  private:
+ static void append_window(std::string& msg,const AdminWindowV1& w){
+  require(w.not_before>=0&&w.expires>w.not_before&&w.expires-w.not_before<=900,"invalid administrative window");
+  u64(msg,w.not_before);u64(msg,w.expires);
+ }
+ static I wall_seconds(){return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();}
+ // Persist each new clock observation before any business mutation; reacquire
+ // and resample under the same anchor lock before admitting a permit.
+ // The private forced time is available only to the native fixture friend.
+ static std::unique_ptr<Tx> begin_admin(Db& db,const std::string& s,I c,I w,const std::string& instance,const AdminWindowV1& window,I forced=-1){
+  std::string ignored;append_window(ignored,window);
+  for(int attempt=0;attempt<8;++attempt){
+   auto tx=std::make_unique<Tx>(db);identity(db,s,c,w);(void)supervisor_state(db,instance);
+   const I now=forced==-1?wall_seconds():forced;
+   const auto prior=scalar(db,"SELECT watermark FROM admin_clock WHERE singleton=1");
+   require(prior>=0&&now>=prior,"administrative clock rollback");
+   if(now>prior){Stmt q(db,"UPDATE admin_clock SET watermark=? WHERE singleton=1 AND watermark=?");q.num(1,now);q.num(2,prior);q.done();require(sqlite3_changes(db.db)==1,"administrative clock CAS failed");tx->commit();continue;}
+   require(now>=window.not_before,"administrative permit not yet valid");
+   require(now<window.expires,"administrative permit expired");return tx;
+  }
+  throw std::runtime_error("administrative clock contention");
+ }
  static void append_signature(std::string& msg,const SupervisorSignatureV1& sig){field(msg,std::string(reinterpret_cast<const char*>(sig.data()),sig.size()));}
  static void append_approvals(std::string& msg,const std::array<RecoveryApprovalV1,2>& approvals){for(const auto& a:approvals){u64(msg,static_cast<std::uint64_t>(a.slot));append_signature(msg,a.signature);}}
  static std::string admin_digest(const std::string& msg){std::string bytes;field(bytes,"atto.crdt.admin.receipt.v1");field(bytes,msg);std::array<unsigned char,32> out{};unsigned int n=0;require(EVP_Digest(bytes.data(),bytes.size(),out.data(),&n,EVP_sha256(),nullptr)==1&&n==out.size(),"admin digest failed");return hex(out.data(),out.size());}
@@ -140,6 +163,7 @@ class AuthenticatedReceiptStoreV1 {
    for(std::size_t i=0;i<recovery.size();++i){Stmt q(anchor,"INSERT INTO recovery_keys VALUES(?,?)");q.num(1,static_cast<I>(i));q.str(2,key_bytes(recovery[i]));q.done();Stmt h(anchor,"INSERT INTO used_recovery_keys VALUES(?)");h.str(1,key_bytes(recovery[i]));h.done();}
    {Stmt q(anchor,"INSERT INTO used_supervisor_keys VALUES(?)");q.str(1,key_bytes(supervisor));q.done();}
    {Stmt q(anchor,"INSERT INTO used_capabilities VALUES(?)");q.str(1,digest);q.done();}
+   anchor.exec("CREATE TABLE admin_clock(singleton INTEGER PRIMARY KEY CHECK(singleton=1),watermark INTEGER NOT NULL CHECK(watermark>=0));INSERT INTO admin_clock VALUES(1,0)");
    anchor.exec("CREATE TABLE admin_receipts(id TEXT PRIMARY KEY NOT NULL,kind INTEGER NOT NULL,result INTEGER NOT NULL,epoch INTEGER NOT NULL,supervisor_generation INTEGER NOT NULL,recovery_generation INTEGER NOT NULL) WITHOUT ROWID");
    local.exec("CREATE TABLE receipts(rank INTEGER PRIMARY KEY,id TEXT UNIQUE NOT NULL,delta INTEGER NOT NULL,p INTEGER NOT NULL,n INTEGER NOT NULL,mac TEXT NOT NULL)");
    {Stmt q(anchor,"INSERT INTO anchor_head VALUES(1,0,0,0,?,1)");q.str(1,genesis());q.done();}l.commit();a.commit();
@@ -172,8 +196,8 @@ class AuthenticatedReceiptStoreV1 {
   return rotate_impl(ap,s,c,w,p,nullptr);
  }
  private:
- static I rotate_impl(const std::string& ap,const std::string& s,I c,I w,const SupervisorRotationV1& p,void(*hook)(int)){
-  const auto msg=rotation_message(s,c,w,p);Db db(ap,false);durability(db);Tx tx(db);identity(db,s,c,w);
+ static I rotate_impl(const std::string& ap,const std::string& s,I c,I w,const SupervisorRotationV1& p,void(*hook)(int),I forced=-1){
+  const auto msg=rotation_message(s,c,w,p);Db db(ap,false);durability(db);auto tx=begin_admin(db,s,c,w,p.instance,p.window,forced);
   const auto state=supervisor_state(db,p.instance);require(state.generation==p.expected_generation,"supervisor generation fenced");
   verify_signature(state.public_key,msg,p.current_signature,"rotation authorization denied");
   verify_signature(p.next_key,msg,p.next_signature,"replacement proof denied");
@@ -186,7 +210,7 @@ class AuthenticatedReceiptStoreV1 {
   {Stmt q(db,"UPDATE authority SET supervisor=?,key_generation=? WHERE singleton=1 AND key_generation=? AND supervisor=?");q.str(1,bytes);q.num(2,state.generation+1);q.num(3,state.generation);q.str(4,key_bytes(state.public_key));q.done();require(sqlite3_changes(db.db)==1,"supervisor rotation CAS failed");}
   record_admin(db,admin_id(s,c,w,p),2,state.generation+1);
   if(hook)hook(0);
-  tx.commit();if(hook)hook(1);return state.generation+1;
+  tx->commit();if(hook)hook(1);return state.generation+1;
  }
  static void verify_recovery_quorum(Db& db,const std::string& msg,const std::array<RecoveryApprovalV1,2>& approvals){
   require(approvals[0].slot!=approvals[1].slot,"duplicate recovery signer");
@@ -197,8 +221,8 @@ class AuthenticatedReceiptStoreV1 {
  // Current recovery quorum authorizes one replacement; all prior recovery permits expire.
  static I rotate_recovery(const std::string& ap,const std::string& s,I c,I w,const RecoveryRotationV1& p){return rotate_recovery_impl(ap,s,c,w,p,nullptr);}
  private:
- static I rotate_recovery_impl(const std::string& ap,const std::string& s,I c,I w,const RecoveryRotationV1& p,void(*hook)(int)){
-  const auto msg=recovery_rotation_message(s,c,w,p);Db db(ap,false);durability(db);Tx tx(db);identity(db,s,c,w);(void)supervisor_state(db,p.instance);
+ static I rotate_recovery_impl(const std::string& ap,const std::string& s,I c,I w,const RecoveryRotationV1& p,void(*hook)(int),I forced=-1){
+  const auto msg=recovery_rotation_message(s,c,w,p);Db db(ap,false);durability(db);auto tx=begin_admin(db,s,c,w,p.instance,p.window,forced);(void)supervisor_state(db,p.instance);
   const auto generation=scalar(db,"SELECT recovery_generation FROM authority WHERE singleton=1");require(generation==p.expected_generation,"recovery generation fenced");
   verify_recovery_quorum(db,msg,p.approvals);verify_signature(p.next_key,msg,p.next_signature,"replacement proof denied");
   require(generation<std::numeric_limits<I>::max(),"recovery generation exhausted");require(scalar(db,"SELECT count(*) FROM used_recovery_keys")<cap,"recovery key quota");const auto bytes=key_bytes(p.next_key);
@@ -209,7 +233,7 @@ class AuthenticatedReceiptStoreV1 {
   {Stmt q(db,"UPDATE authority SET recovery_generation=? WHERE singleton=1 AND recovery_generation=?");q.num(1,generation+1);q.num(2,generation);q.done();require(sqlite3_changes(db.db)==1,"recovery generation CAS failed");}
   record_admin(db,admin_id(s,c,w,p),4,generation+1);
   if(hook)hook(0);
-  tx.commit();if(hook)hook(1);return generation+1;
+  tx->commit();if(hook)hook(1);return generation+1;
  }
  public:
  // Emergency authority is independent of the current supervisor and receipt key.
@@ -218,8 +242,8 @@ class AuthenticatedReceiptStoreV1 {
  // The replacement writer must still verify the existing chain before use.
  static I emergency_recover(const std::string& ap,const std::string& s,I c,I w,const EmergencyRecoveryV1& p){return emergency_impl(ap,s,c,w,p,nullptr);}
  private:
- static I emergency_impl(const std::string& ap,const std::string& s,I c,I w,const EmergencyRecoveryV1& p,void(*hook)(int)){
-  const auto msg=recovery_message(s,c,w,p);Db db(ap,false);durability(db);Tx tx(db);identity(db,s,c,w);
+ static I emergency_impl(const std::string& ap,const std::string& s,I c,I w,const EmergencyRecoveryV1& p,void(*hook)(int),I forced=-1){
+  const auto msg=recovery_message(s,c,w,p);Db db(ap,false);durability(db);auto tx=begin_admin(db,s,c,w,p.instance,p.window,forced);
   const auto state=supervisor_state(db,p.instance);require(state.generation==p.expected_generation,"supervisor generation fenced");
   const auto epoch=scalar(db,"SELECT epoch FROM anchor_head WHERE singleton=1");require(epoch==p.expected_epoch,"writer fenced");
   require(scalar(db,"SELECT recovery_generation FROM authority WHERE singleton=1")==p.recovery_generation,"recovery generation fenced");
@@ -237,16 +261,20 @@ class AuthenticatedReceiptStoreV1 {
   {Stmt q(db,"UPDATE anchor_head SET epoch=? WHERE singleton=1 AND epoch=?");q.num(1,epoch+1);q.num(2,epoch);q.done();require(sqlite3_changes(db.db)==1,"emergency writer CAS failed");}
   record_admin(db,admin_id(s,c,w,p),3,epoch+1);
   if(hook)hook(0);
-  tx.commit();if(hook)hook(1);return epoch+1;
+  tx->commit();if(hook)hook(1);return epoch+1;
  }
  public:
  // Signed, instance-bound supervisor permit; expected epoch is a CAS input.
  // Recover the authenticated suffix before granting a strictly newer epoch.
- // No clock or lease is involved. Caller must protect supervisor signing key and deliver the fresh capability securely.
+ // Signed validity is checked at admission, not a writer lease. Protect signing key and fresh capability.
  static I takeover(const std::string& lp,const std::string& ap,const std::string& s,I c,I w,const AuthKeyV1& k,const TakeoverPermitV1& permit){
+  return takeover_impl(lp,ap,s,c,w,k,permit,nullptr);
+ }
+ private:
+ static I takeover_impl(const std::string& lp,const std::string& ap,const std::string& s,I c,I w,const AuthKeyV1& k,const TakeoverPermitV1& permit,void(*hook)(int),I forced=-1){
   const auto expected_epoch=permit.expected_epoch;
   AuthenticatedReceiptStoreV1 x(lp,ap,s,c,w,k,expected_epoch,{},false);
-  Tx a(x.anchor);x.fence_epoch();x.authorize(permit);Tx l(x.local);
+  auto a=begin_admin(x.anchor,s,c,w,permit.instance,permit.window,forced);x.fence_epoch();x.authorize(permit);Tx l(x.local);
   const auto before=x.trusted_head(),h=x.verified(before);
   require(expected_epoch<std::numeric_limits<I>::max(),"writer epoch exhausted");
   require(scalar(x.anchor,"SELECT count(*) FROM used_capabilities")<cap-1,"writer capability emergency reserve");
@@ -257,8 +285,11 @@ class AuthenticatedReceiptStoreV1 {
   Stmt q(x.anchor,"UPDATE anchor_head SET epoch=? WHERE singleton=1 AND epoch=?");
   q.num(1,expected_epoch+1);q.num(2,expected_epoch);q.done();require(sqlite3_changes(x.anchor.db)==1,"writer epoch CAS failed");
   record_admin(x.anchor,admin_id(s,c,w,permit),1,expected_epoch+1);
-  a.commit();return expected_epoch+1;
+  if(hook)hook(0);
+  a->commit();if(hook)hook(1);return expected_epoch+1;
  }
+ public:
+ // Writer lifetime is independent of administrative permit expiration.
  ~AuthenticatedReceiptStoreV1(){OPENSSL_cleanse(key.data(),key.size());OPENSSL_cleanse(capability.data(),capability.size());}
  AuthHeadV1 read(){std::lock_guard<std::mutex> lock(mu);Tx a(anchor);fence();Tx l(local);const auto before=trusted_head(),h=verified(before);l.commit();publish(before,h);a.commit();return h;}
  Pair apply(const std::string& id,I delta){return apply_impl(id,delta,nullptr);}
