@@ -1,0 +1,26 @@
+name: Distributed state bounded reference
+on:
+  pull_request:
+    paths:
+      - 'tests/distributed_state_migration_model_v1.mjs'
+      - '.github/workflows/distributed-state-reference-v1.yml'
+      - 'docs/proposals/distributed-state-v0.md'
+  push:
+    paths:
+      - 'tests/distributed_state_migration_model_v1.mjs'
+      - '.github/workflows/distributed-state-reference-v1.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  bounded-model:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Verify exact checkout and execute bounded reference
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          node tests/distributed_state_migration_model_v1.mjs
