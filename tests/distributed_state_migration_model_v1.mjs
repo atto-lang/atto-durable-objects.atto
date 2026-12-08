@@ -308,3 +308,34 @@ function checkPersistentCrdt(){
  return {status:"PASS",states,edges,rejected,duplicates,crashReopenEdges:crashes,convergenceChecks:convergence,negativeControls:2,scope:"finite two-writer grow-only component model, atomic persistence and stable writer identity assumed"};
 }
 console.log(JSON.stringify(checkPersistentCrdt()));
+
+function verifyReceiptHistory(){
+ const assert=(ok,msg)=>{if(!ok)throw Error(msg)};
+ function valid(rows,terminal){
+  if(rows.length>4096||new Set(rows.map(x=>x.id)).size!==rows.length)return false;
+  if(rows.some(x=>typeof x.id!=="string"||x.id.length<1||x.id.length>128||x.id.includes("\0")||![1,-1].includes(x.d)||![x.p,x.n].every(v=>Number.isSafeInteger(v)&&v>=0&&v<=4096)))return false;
+  let p=0,n=0;
+  for(const row of [...rows].sort((a,b)=>a.p+a.n-b.p-b.n)){if(row.d===1)p++;else n++;if(row.p!==p||row.n!==n)return false}
+  return p===terminal[0]&&n===terminal[1];
+ }
+ let validHistories=0,mutations=0,deleted=0,duplicate=0,terminalMismatch=0;
+ for(let len=0;len<=6;len++)for(let mask=0;mask<2**len;mask++){
+  let p=0,n=0;const rows=[];
+  for(let i=0;i<len;i++){const d=mask&(1<<i)?1:-1;if(d===1)p++;else n++;rows.push({id:"op"+i,d,p,n})}
+  const terminal=[p,n];assert(valid(rows.slice().reverse(),terminal),"valid history rejected");validHistories++;
+  for(let i=0;i<len;i++){
+   for(let a=0;a<=len;a++)for(let b=0;b<=len;b++){
+    if(a===rows[i].p&&b===rows[i].n)continue;
+    const v=rows.map((r,j)=>j===i?{...r,p:a,n:b}:r);assert(!valid(v,terminal),"mutated receipt accepted");mutations++;
+   }
+   assert(!valid(rows.filter((_,j)=>j!==i),terminal),"deleted receipt accepted");deleted++;
+   assert(!valid([...rows,rows[i]],terminal),"duplicate receipt accepted");duplicate++;
+  }
+  assert(!valid(rows,[p+1,n]),"terminal mismatch accepted");terminalMismatch++;
+ }
+ const witness=[{id:"a",d:1,p:1,n:0},{id:"b",d:1,p:2,n:0}];
+ const swapped=witness.map((r,i)=>({...r,id:witness[1-i].id}));
+ assert(valid(swapped,[2,0]),"boundary witness should pass structural validation");
+ return {status:"PASS",validHistories,singlePairMutationsRejected:mutations,deletionsRejected:deleted,duplicateRowsRejected:duplicate,terminalMismatchesRejected:terminalMismatch,coherentRewriteNotDetected:1,scope:"bounded structural receipt validation; no cryptographic authenticity or backup rollback protection"};
+}
+console.log(JSON.stringify(verifyReceiptHistory()));
