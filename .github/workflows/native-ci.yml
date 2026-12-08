@@ -6,6 +6,7 @@ on:
       - 'src/native/**'
       - 'tests/**'
       - 'CMakeLists.txt'
+      - 'scripts/verify_ci_checkout_head.sh'
       - '.github/workflows/native-ci.yml'
   workflow_dispatch:
 permissions:
@@ -30,7 +31,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
-          test -z "$(git status --porcelain --untracked-files=all)"
+          EXPECTED_HEAD="$EXPECTED_SHA" bash scripts/verify_ci_checkout_head.sh
           sudo apt-get update
           sudo apt-get install -y libsqlite3-dev
       - name: Build and run complete CTest registry
@@ -62,7 +63,7 @@ jobs:
           EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
-          test -z "$(git status --porcelain --untracked-files=all)"
+          EXPECTED_HEAD="$EXPECTED_SHA" bash scripts/verify_ci_checkout_head.sh
           git ls-tree -r HEAD native CMakeLists.txt
       - name: Install system SQLite development headers
         run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
@@ -101,7 +102,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
-          test -z "$(git status --porcelain --untracked-files=all)"
+          EXPECTED_HEAD="$EXPECTED_SHA" bash scripts/verify_ci_checkout_head.sh
           sudo apt-get update && sudo apt-get install -y libsqlite3-dev
           g++ -std=c++17 -pthread -O1 -g -Wall -Wextra -Wpedantic -Werror -UNDEBUG \
             -fno-omit-frame-pointer -fsanitize=thread -Inative/include \
