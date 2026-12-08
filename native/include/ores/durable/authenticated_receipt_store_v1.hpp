@@ -17,7 +17,7 @@ using ReceiptKeysV1=std::vector<AuthKeyV1>;
 // Verification requires all historical keys; protect them independently in production.
 struct ReceiptKeyRingV1 {
  ReceiptKeysV1 values;
- explicit ReceiptKeyRingV1(const ReceiptKeysV1& keys):values(keys){}
+ explicit ReceiptKeyRingV1(const ReceiptKeysV1& keys){require(!keys.empty()&&keys.size()<=static_cast<std::size_t>(cap),"invalid key ring size");values=keys;}
  ~ReceiptKeyRingV1(){for(auto& k:values)OPENSSL_cleanse(k.data(),k.size());}
  ReceiptKeyRingV1(const ReceiptKeyRingV1&)=delete;
  ReceiptKeyRingV1& operator=(const ReceiptKeyRingV1&)=delete;
@@ -150,10 +150,11 @@ class AuthenticatedReceiptStoreV1 {
  // an exact prefix, not simply as an equal rank or final counter value.
  void validate_receipt_keys(I anchored_rank){
   require(scalar(anchor,"SELECT count(*) FROM receipt_keys")==static_cast<I>(keys.values.size()),"receipt key generation unavailable");
-  Stmt q(anchor,"SELECT generation,first_rank,digest FROM receipt_keys ORDER BY generation");I generation=0,last=0;
+  Stmt q(anchor,"SELECT generation,first_rank,digest,rotation_id FROM receipt_keys ORDER BY generation");I generation=0,last=0;
   while(q.row()){
    ++generation;const auto first=q.get(1);require(q.get(0)==generation&&first>last&&first<=anchored_rank+1&&(generation!=1||first==1),"invalid receipt key schedule");
-   require(equal(q.text(2),receipt_key_digest(keys.values.at(static_cast<std::size_t>(generation-1)))),"receipt authentication failed");last=first;
+   require(equal(q.text(2),receipt_key_digest(keys.values.at(static_cast<std::size_t>(generation-1)))),"receipt authentication failed");
+   require(generation==1?sqlite3_column_type(q.s,3)==SQLITE_NULL:sqlite3_column_type(q.s,3)==SQLITE_TEXT&&sqlite3_column_bytes(q.s,3)==64&&hex64(q.text(3)),"invalid receipt rotation id");last=first;
   }
   require(generation>0,"missing receipt key schedule");
  }

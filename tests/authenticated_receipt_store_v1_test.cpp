@@ -3,12 +3,14 @@
 #include <filesystem>
 #include <iostream>
 #include <thread>
+#include <atomic>
 #include <exception>
 #include <sys/wait.h>
 #include <unistd.h>
 using namespace ores::durable::crdt_v1;
 namespace ores::durable::crdt_v1 {
 struct AuthenticatedReceiptTestAccessV1 {
+ static void leave_suffix(AuthenticatedReceiptStoreV1& s){s.apply_impl("pending",1,[](int point){if(point==1)throw std::runtime_error("simulated lost anchor commit");});}
  static I key_rotation(AuthenticatedReceiptStoreV1& s,const ReceiptKeyRotationV1& p,const AuthKeyV1& next,void(*hook)(int)=nullptr){return s.rotate_receipt_key_impl(p,next,hook);}
  static I timed_takeover(const std::string& l,const std::string& a,const AuthKeyV1& k,const TakeoverPermitV1& p,I now,void(*hook)(int)=nullptr){return AuthenticatedReceiptStoreV1::takeover_impl(l,a,"actor/i1",1,0,k,p,hook,now);}
  static I timed_rotation(const std::string& a,const SupervisorRotationV1& p,I now){return AuthenticatedReceiptStoreV1::rotate_impl(a,"actor/i1",1,0,p,nullptr,now);}
@@ -348,6 +350,49 @@ int main(){
  assert(Base::takeover(kl,ka,"actor/i1",1,0,ReceiptKeysV1{key(),k2,k3},permit(ka,"actor/i1",1,0,1,token(2)))==2);
  {Base x(kl,ka,"actor/i1",1,0,ReceiptKeysV1{key(),k2,k3},2,token(2));assert(x.read().rank==3);}
  assert(status(change)==2);
+ }
+ // Cutover/write contention, pending suffix and independently constructed old-key MAC.
+ {
+ const auto next=[](){auto k=key();k[0]^=0x80;return k;}();
+ const auto make=[&](const std::string& ap,const AuthHeadV1& h){ReceiptKeyRotationV1 p{instance(ap),h.mac,Base::receipt_key_digest(next),1,1,1,h.rank,fixture_window,{}};p.signature=sign(Base::receipt_key_rotation_message("actor/i1",1,0,p),0);return p;};
+ const auto pl=dir+"/pending-l",pa=dir+"/pending-a";S::provision(pl,pa,"actor/i1",1,0,key());
+ {S x(pl,pa,"actor/i1",1,0,key(),1);x.apply("first",1);auto stale=make(pa,x.read());
+  reject([&]{AuthenticatedReceiptTestAccessV1::leave_suffix(x);},"simulated lost anchor commit");
+  reject([&]{x.rotate_receipt_key(stale,next);},"unanchored receipt suffix");
+  {Db d(pa,false);Stmt q(d,"SELECT rank FROM anchor_head");assert(q.row()&&q.get(0)==1);}
+  const auto recovered=x.read();assert(recovered.rank==2);assert((x.apply("pending",1)==Pair{2,0}));
+  reject([&]{x.rotate_receipt_key(stale,next);},"receipt rotation head changed");assert(x.rotate_receipt_key(make(pa,recovered),next)==2);
+ }
+ {Base x(pl,pa,"actor/i1",1,0,ReceiptKeysV1{key(),next},1,token(1));assert(x.read().rank==2);}
+ // Independent encoding of a valid old-generation MAC at the new generation rank.
+ const auto fl=dir+"/forged-l",fa=dir+"/forged-a";S::provision(fl,fa,"actor/i1",1,0,key());AuthHeadV1 old{};
+ {S x(fl,fa,"actor/i1",1,0,key(),1);x.apply("first",1);old=x.read();assert(x.rotate_receipt_key(make(fa,old),next)==2);}
+ const auto u64=[](std::string& m,std::uint64_t v){for(int i=7;i>=0;--i)m.push_back(static_cast<char>((v>>(8*i))&255));};
+ const auto field=[&](std::string& m,const std::string& v){u64(m,v.size());m+=v;};
+ std::string msg;field(msg,"atto.crdt.auth.receipt.v1");field(msg,"actor/i1");u64(msg,1);u64(msg,0);field(msg,old.mac);u64(msg,2);field(msg,"forged");u64(msg,1);u64(msg,2);u64(msg,0);
+ auto old_key=key();std::array<unsigned char,32> bytes{};size_t n=0;
+ assert(EVP_Q_mac(nullptr,"HMAC",nullptr,"SHA256",nullptr,old_key.data(),old_key.size(),reinterpret_cast<const unsigned char*>(msg.data()),msg.size(),bytes.data(),bytes.size(),&n)&&n==bytes.size());
+ std::string forged;for(auto b:bytes){forged+="0123456789abcdef"[b>>4];forged+="0123456789abcdef"[b&15];}
+ backup(fl,dir+"/forged-copy");{Db d(dir+"/forged-copy",false);Stmt q(d,"INSERT INTO receipts VALUES(2,'forged',1,2,0,?)");q.str(1,forged);q.done();}
+ reject([&]{Base x(dir+"/forged-copy",fa,"actor/i1",1,0,ReceiptKeysV1{key(),next},1,token(1));},"receipt authentication failed");
+ {Base x(fl,fa,"actor/i1",1,0,ReceiptKeysV1{key(),next},1,token(1));assert(x.read().rank==1);assert((x.apply("valid",1)==Pair{2,0}));assert(x.read().mac!=forged);}
+ {Db d(fa,false);d.exec("UPDATE receipt_keys SET rotation_id=NULL WHERE generation=2");}
+ reject([&]{Base x(fl,fa,"actor/i1",1,0,ReceiptKeysV1{key(),next},1,token(1));},"invalid receipt rotation id");
+ reject([&]{Base x(fl,fa,"actor/i1",1,0,ReceiptKeysV1(static_cast<std::size_t>(cap)+1,key()),1,token(1));},"invalid key ring size");
+ int write_first=0,rotate_first=0;
+ for(int trial=0;trial<16;++trial){
+  const auto rl=dir+"/race-l"+std::to_string(trial),ra=dir+"/race-a"+std::to_string(trial);S::provision(rl,ra,"actor/i1",1,0,key());
+  S writer(rl,ra,"actor/i1",1,0,key(),1),rotator(rl,ra,"actor/i1",1,0,key(),1);writer.apply("first",1);const auto signed_request=make(ra,writer.read());
+  std::atomic<int> ready{0};std::array<std::string,2> outcomes{};std::array<std::exception_ptr,2> errors{};
+  const auto gate=[&]{++ready;while(ready.load()!=2)std::this_thread::yield();};
+  std::thread w([&]{gate();try{writer.apply("race",1);outcomes[0]="ok";}catch(const std::runtime_error& e){outcomes[0]=e.what();}catch(...){errors[0]=std::current_exception();}});
+  std::thread r([&]{gate();try{rotator.rotate_receipt_key(signed_request,next);outcomes[1]="ok";}catch(const std::runtime_error& e){outcomes[1]=e.what();}catch(...){errors[1]=std::current_exception();}});
+  w.join();r.join();for(const auto& error:errors)if(error)std::rethrow_exception(error);
+  if(outcomes[0]=="ok"){++write_first;assert(outcomes[1]=="receipt rotation head changed");assert(writer.read().rank==2);assert(rotator.rotate_receipt_key(make(ra,writer.read()),next)==2);}
+  else{++rotate_first;assert(outcomes[0]=="receipt key generation unavailable"&&outcomes[1]=="ok");}
+  Base reopened(rl,ra,"actor/i1",1,0,ReceiptKeysV1{key(),next},1,token(1));assert((reopened.apply("race",1)==Pair{2,0}));assert(reopened.read().rank==2);
+ }
+ assert(write_first+rotate_first==16);std::cout<<"CUTOVER_RACES write_first="<<write_first<<" rotate_first="<<rotate_first<<"\n";
  }
  // Invalid initial trust separation is rejected.
  reject([&]{Base::provision(dir+"/bad-l",dir+"/bad-a","actor/i1",1,0,key(),token(1),instance(dir+"/bad-a"),public_key(),{public_key(10),public_key(10),public_key(12)});},"duplicate recovery key");
