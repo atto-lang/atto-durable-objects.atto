@@ -18,7 +18,8 @@ struct TakeoverPermitV1 { std::string instance; I expected_epoch; std::string ne
 struct SupervisorRotationV1 { std::string instance; I expected_generation; SupervisorPublicV1 next_key; SupervisorSignatureV1 current_signature, next_signature; };
 using RecoveryKeysV1=std::array<SupervisorPublicV1,3>;
 struct RecoveryApprovalV1 { I slot; SupervisorSignatureV1 signature; };
-struct EmergencyRecoveryV1 { std::string instance; I expected_generation,expected_epoch; SupervisorPublicV1 next_key; std::string next_digest; SupervisorSignatureV1 next_signature; std::array<RecoveryApprovalV1,2> approvals; };
+struct EmergencyRecoveryV1 { std::string instance; I expected_generation,expected_epoch; SupervisorPublicV1 next_key; std::string next_digest; SupervisorSignatureV1 next_signature; std::array<RecoveryApprovalV1,2> approvals; I recovery_generation=1; };
+struct RecoveryRotationV1 { std::string instance; I expected_generation,slot; SupervisorPublicV1 next_key; SupervisorSignatureV1 next_signature; std::array<RecoveryApprovalV1,2> approvals; };
 struct SupervisorStateV1 { I generation; SupervisorPublicV1 public_key; };
 struct AuthHeadV1 { I rank; Pair pair; std::string mac; };
 class AuthenticatedReceiptStoreV1 {
@@ -55,8 +56,12 @@ class AuthenticatedReceiptStoreV1 {
   std::string msg;field(msg,"atto.crdt.supervisor.rotation.ed25519.v1");field(msg,s);u64(msg,c);u64(msg,w);field(msg,p.instance);u64(msg,p.expected_generation);field(msg,key_bytes(p.next_key));return msg;
  }
  static std::string recovery_message(const std::string& s,I c,I w,const EmergencyRecoveryV1& p){
-  label(s);require(c>0&&(w==0||w==1)&&p.expected_generation>0&&p.expected_epoch>0&&hex64(p.instance)&&hex64(p.next_digest)&&nonzero(p.next_key),"invalid recovery permit");
-  std::string msg;field(msg,"atto.crdt.emergency.recovery.ed25519.v1");field(msg,s);u64(msg,c);u64(msg,w);field(msg,p.instance);u64(msg,p.expected_generation);u64(msg,p.expected_epoch);field(msg,key_bytes(p.next_key));field(msg,p.next_digest);return msg;
+  label(s);require(c>0&&(w==0||w==1)&&p.expected_generation>0&&p.expected_epoch>0&&p.recovery_generation>0&&hex64(p.instance)&&hex64(p.next_digest)&&nonzero(p.next_key),"invalid recovery permit");
+  std::string msg;field(msg,"atto.crdt.emergency.recovery.ed25519.v2");field(msg,s);u64(msg,c);u64(msg,w);field(msg,p.instance);u64(msg,p.expected_generation);u64(msg,p.expected_epoch);u64(msg,p.recovery_generation);field(msg,key_bytes(p.next_key));field(msg,p.next_digest);return msg;
+ }
+ static std::string recovery_rotation_message(const std::string& s,I c,I w,const RecoveryRotationV1& p){
+  label(s);require(c>0&&(w==0||w==1)&&p.expected_generation>0&&p.slot>=0&&p.slot<3&&hex64(p.instance)&&nonzero(p.next_key),"invalid recovery rotation permit");
+  std::string msg;field(msg,"atto.crdt.recovery.rotation.ed25519.v1");field(msg,s);u64(msg,c);u64(msg,w);field(msg,p.instance);u64(msg,p.expected_generation);u64(msg,p.slot);field(msg,key_bytes(p.next_key));return msg;
  }
  private:
  static std::string key_bytes(const SupervisorPublicV1& pub){return std::string(reinterpret_cast<const char*>(pub.data()),pub.size());}
@@ -113,9 +118,9 @@ class AuthenticatedReceiptStoreV1 {
    for(std::size_t i=0;i<recovery.size();++i){require(nonzero(recovery[i])&&recovery[i]!=supervisor,"invalid recovery key");for(std::size_t j=0;j<i;++j)require(recovery[i]!=recovery[j],"duplicate recovery key");}const auto digest=capability_digest(capability);
    create_identity(anchor,scope,config,writer);create_identity(local,scope,config,writer);
    anchor.exec("CREATE TABLE anchor_head(singleton INTEGER PRIMARY KEY CHECK(singleton=1),rank INTEGER NOT NULL,p INTEGER NOT NULL,n INTEGER NOT NULL,mac TEXT NOT NULL,epoch INTEGER NOT NULL CHECK(epoch>0))");
-   anchor.exec("CREATE TABLE authority(singleton INTEGER PRIMARY KEY CHECK(singleton=1),instance TEXT NOT NULL,supervisor TEXT NOT NULL,capability TEXT NOT NULL,key_generation INTEGER NOT NULL CHECK(key_generation>0));CREATE TABLE used_supervisor_keys(pubkey TEXT PRIMARY KEY NOT NULL) WITHOUT ROWID;CREATE TABLE recovery_keys(slot INTEGER PRIMARY KEY CHECK(slot BETWEEN 0 AND 2),pubkey TEXT NOT NULL UNIQUE);CREATE TABLE used_capabilities(digest TEXT PRIMARY KEY NOT NULL) WITHOUT ROWID");
-   {Stmt q(anchor,"INSERT INTO authority VALUES(1,?,?,?,1)");q.str(1,instance);q.str(2,std::string(reinterpret_cast<const char*>(supervisor.data()),supervisor.size()));q.str(3,digest);q.done();}
-   for(std::size_t i=0;i<recovery.size();++i){Stmt q(anchor,"INSERT INTO recovery_keys VALUES(?,?)");q.num(1,static_cast<I>(i));q.str(2,key_bytes(recovery[i]));q.done();}
+   anchor.exec("CREATE TABLE authority(singleton INTEGER PRIMARY KEY CHECK(singleton=1),instance TEXT NOT NULL,supervisor TEXT NOT NULL,capability TEXT NOT NULL,key_generation INTEGER NOT NULL CHECK(key_generation>0),recovery_generation INTEGER NOT NULL CHECK(recovery_generation>0));CREATE TABLE used_supervisor_keys(pubkey TEXT PRIMARY KEY NOT NULL) WITHOUT ROWID;CREATE TABLE recovery_keys(slot INTEGER PRIMARY KEY CHECK(slot BETWEEN 0 AND 2),pubkey TEXT NOT NULL UNIQUE);CREATE TABLE used_recovery_keys(pubkey TEXT PRIMARY KEY NOT NULL) WITHOUT ROWID;CREATE TABLE used_capabilities(digest TEXT PRIMARY KEY NOT NULL) WITHOUT ROWID");
+   {Stmt q(anchor,"INSERT INTO authority VALUES(1,?,?,?,1,1)");q.str(1,instance);q.str(2,std::string(reinterpret_cast<const char*>(supervisor.data()),supervisor.size()));q.str(3,digest);q.done();}
+   for(std::size_t i=0;i<recovery.size();++i){Stmt q(anchor,"INSERT INTO recovery_keys VALUES(?,?)");q.num(1,static_cast<I>(i));q.str(2,key_bytes(recovery[i]));q.done();Stmt h(anchor,"INSERT INTO used_recovery_keys VALUES(?)");h.str(1,key_bytes(recovery[i]));h.done();}
    {Stmt q(anchor,"INSERT INTO used_supervisor_keys VALUES(?)");q.str(1,key_bytes(supervisor));q.done();}
    {Stmt q(anchor,"INSERT INTO used_capabilities VALUES(?)");q.str(1,digest);q.done();}
    local.exec("CREATE TABLE receipts(rank INTEGER PRIMARY KEY,id TEXT UNIQUE NOT NULL,delta INTEGER NOT NULL,p INTEGER NOT NULL,n INTEGER NOT NULL,mac TEXT NOT NULL)");
@@ -146,12 +151,34 @@ class AuthenticatedReceiptStoreV1 {
   require(state.generation<std::numeric_limits<I>::max(),"supervisor generation exhausted");
   require(scalar(db,"SELECT count(*) FROM used_supervisor_keys")<cap-1,"supervisor key emergency reserve");
   const auto bytes=key_bytes(p.next_key);
-  {Stmt q(db,"SELECT 1 FROM recovery_keys WHERE pubkey=?");q.str(1,bytes);require(!q.row(),"recovery key cannot supervise");}
+  {Stmt q(db,"SELECT 1 FROM used_recovery_keys WHERE pubkey=?");q.str(1,bytes);require(!q.row(),"recovery key cannot supervise");}
   {Stmt q(db,"SELECT 1 FROM used_supervisor_keys WHERE pubkey=?");q.str(1,bytes);require(!q.row(),"supervisor key reused");}
   {Stmt q(db,"INSERT INTO used_supervisor_keys VALUES(?)");q.str(1,bytes);q.done();}
   {Stmt q(db,"UPDATE authority SET supervisor=?,key_generation=? WHERE singleton=1 AND key_generation=? AND supervisor=?");q.str(1,bytes);q.num(2,state.generation+1);q.num(3,state.generation);q.str(4,key_bytes(state.public_key));q.done();require(sqlite3_changes(db.db)==1,"supervisor rotation CAS failed");}
   if(hook)hook(0);
   tx.commit();if(hook)hook(1);return state.generation+1;
+ }
+ static void verify_recovery_quorum(Db& db,const std::string& msg,const std::array<RecoveryApprovalV1,2>& approvals){
+  require(approvals[0].slot!=approvals[1].slot,"duplicate recovery signer");
+  require(scalar(db,"SELECT count(*) FROM recovery_keys")==3,"invalid recovery inventory");
+  for(const auto& approval:approvals){require(approval.slot>=0&&approval.slot<3,"invalid recovery slot");Stmt q(db,"SELECT pubkey FROM recovery_keys WHERE slot=?");q.num(1,approval.slot);require(q.row(),"missing recovery signer");verify_signature(decode_key(q.text(0)),msg,approval.signature,"recovery authorization denied");}
+ }
+ public:
+ // Current recovery quorum authorizes one replacement; all prior recovery permits expire.
+ static I rotate_recovery(const std::string& ap,const std::string& s,I c,I w,const RecoveryRotationV1& p){return rotate_recovery_impl(ap,s,c,w,p,nullptr);}
+ private:
+ static I rotate_recovery_impl(const std::string& ap,const std::string& s,I c,I w,const RecoveryRotationV1& p,void(*hook)(int)){
+  const auto msg=recovery_rotation_message(s,c,w,p);Db db(ap,false);durability(db);Tx tx(db);identity(db,s,c,w);(void)supervisor_state(db,p.instance);
+  const auto generation=scalar(db,"SELECT recovery_generation FROM authority WHERE singleton=1");require(generation==p.expected_generation,"recovery generation fenced");
+  verify_recovery_quorum(db,msg,p.approvals);verify_signature(p.next_key,msg,p.next_signature,"replacement proof denied");
+  require(generation<std::numeric_limits<I>::max(),"recovery generation exhausted");require(scalar(db,"SELECT count(*) FROM used_recovery_keys")<cap,"recovery key quota");const auto bytes=key_bytes(p.next_key);
+  {Stmt q(db,"SELECT 1 FROM used_recovery_keys WHERE pubkey=?");q.str(1,bytes);require(!q.row(),"recovery key reused");}
+  {Stmt q(db,"SELECT 1 FROM used_supervisor_keys WHERE pubkey=?");q.str(1,bytes);require(!q.row(),"supervisor key cannot recover");}
+  {Stmt q(db,"INSERT INTO used_recovery_keys VALUES(?)");q.str(1,bytes);q.done();}
+  {Stmt q(db,"UPDATE recovery_keys SET pubkey=? WHERE slot=?");q.str(1,bytes);q.num(2,p.slot);q.done();require(sqlite3_changes(db.db)==1,"recovery key update failed");}
+  {Stmt q(db,"UPDATE authority SET recovery_generation=? WHERE singleton=1 AND recovery_generation=?");q.num(1,generation+1);q.num(2,generation);q.done();require(sqlite3_changes(db.db)==1,"recovery generation CAS failed");}
+  if(hook)hook(0);
+  tx.commit();if(hook)hook(1);return generation+1;
  }
  public:
  // Emergency authority is independent of the current supervisor and receipt key.
@@ -164,14 +191,13 @@ class AuthenticatedReceiptStoreV1 {
   const auto msg=recovery_message(s,c,w,p);Db db(ap,false);durability(db);Tx tx(db);identity(db,s,c,w);
   const auto state=supervisor_state(db,p.instance);require(state.generation==p.expected_generation,"supervisor generation fenced");
   const auto epoch=scalar(db,"SELECT epoch FROM anchor_head WHERE singleton=1");require(epoch==p.expected_epoch,"writer fenced");
-  require(p.approvals[0].slot!=p.approvals[1].slot,"duplicate recovery signer");
-  require(scalar(db,"SELECT count(*) FROM recovery_keys")==3,"invalid recovery inventory");
-  for(const auto& approval:p.approvals){require(approval.slot>=0&&approval.slot<3,"invalid recovery slot");Stmt q(db,"SELECT pubkey FROM recovery_keys WHERE slot=?");q.num(1,approval.slot);require(q.row(),"missing recovery signer");verify_signature(decode_key(q.text(0)),msg,approval.signature,"recovery authorization denied");}
+  require(scalar(db,"SELECT recovery_generation FROM authority WHERE singleton=1")==p.recovery_generation,"recovery generation fenced");
+  verify_recovery_quorum(db,msg,p.approvals);
   verify_signature(p.next_key,msg,p.next_signature,"replacement proof denied");
   require(state.generation<std::numeric_limits<I>::max(),"supervisor generation exhausted");require(epoch<std::numeric_limits<I>::max(),"writer epoch exhausted");
   require(scalar(db,"SELECT count(*) FROM used_supervisor_keys")<cap,"supervisor key quota");require(scalar(db,"SELECT count(*) FROM used_capabilities")<cap,"writer capability quota");
   const auto bytes=key_bytes(p.next_key);
-  {Stmt q(db,"SELECT 1 FROM recovery_keys WHERE pubkey=?");q.str(1,bytes);require(!q.row(),"recovery key cannot supervise");}
+  {Stmt q(db,"SELECT 1 FROM used_recovery_keys WHERE pubkey=?");q.str(1,bytes);require(!q.row(),"recovery key cannot supervise");}
   {Stmt q(db,"SELECT 1 FROM used_supervisor_keys WHERE pubkey=?");q.str(1,bytes);require(!q.row(),"supervisor key reused");}
   {Stmt q(db,"SELECT 1 FROM used_capabilities WHERE digest=?");q.str(1,p.next_digest);require(!q.row(),"writer capability reused");}
   {Stmt q(db,"INSERT INTO used_supervisor_keys VALUES(?)");q.str(1,bytes);q.done();}

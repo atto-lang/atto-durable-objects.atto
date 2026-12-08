@@ -9,6 +9,10 @@
 using namespace ores::durable::crdt_v1;
 namespace ores::durable::crdt_v1 {
 struct AuthenticatedReceiptTestAccessV1 {
+ static void membership_crash(const std::string& a,const RecoveryRotationV1& permit,int point){
+  if(point==0)AuthenticatedReceiptStoreV1::rotate_recovery_impl(a,"actor/i1",1,0,permit,[](int p){if(p==0)_exit(70);});
+  if(point==1)AuthenticatedReceiptStoreV1::rotate_recovery_impl(a,"actor/i1",1,0,permit,[](int p){if(p==1)_exit(71);});
+ }
  static void recovery_crash(const std::string& a,const EmergencyRecoveryV1& permit,int point){
   if(point==0)AuthenticatedReceiptStoreV1::emergency_impl(a,"actor/i1",1,0,permit,[](int p){if(p==0)_exit(60);});
   if(point==1)AuthenticatedReceiptStoreV1::emergency_impl(a,"actor/i1",1,0,permit,[](int p){if(p==1)_exit(61);});
@@ -42,6 +46,9 @@ SupervisorRotationV1 rotation(const std::string& ap,I generation,int old_signer,
 EmergencyRecoveryV1 recovery(const std::string& ap,I generation,I epoch,int next_signer,I next_token,I first=0,I second=1,const std::string& scope="actor/i1"){
  EmergencyRecoveryV1 p{instance(ap),generation,epoch,public_key(next_signer),Base::capability_digest(token(next_token)),{}, {}};
  auto msg=Base::recovery_message(scope,1,0,p);p.next_signature=sign(msg,next_signer);p.approvals={RecoveryApprovalV1{first,sign(msg,10+static_cast<int>(first))},RecoveryApprovalV1{second,sign(msg,10+static_cast<int>(second))}};return p;
+}
+RecoveryRotationV1 membership(const std::string& ap,I gen,I slot,int next,int first=0,int second=1,int first_key=10,int second_key=11){
+ RecoveryRotationV1 p{instance(ap),gen,slot,public_key(next),{}, {}};auto msg=Base::recovery_rotation_message("actor/i1",1,0,p);p.next_signature=sign(msg,next);p.approvals={RecoveryApprovalV1{first,sign(msg,first_key)},RecoveryApprovalV1{second,sign(msg,second_key)}};return p;
 }
 struct S:Base {
  S(const std::string& l,const std::string& a,const std::string& scope,I c,I w,const AuthKeyV1& k,I e):Base(l,a,scope,c,w,k,e,token(e)){}
@@ -245,6 +252,23 @@ int main(){
  assert(Base::emergency_recover(za,"actor/i1",1,0,recovery(za,1,1,1,2))==2);
  reject([&]{Base::emergency_recover(za,"actor/i1",1,0,recovery(za,2,2,2,3));},"supervisor key quota");
  {S next(zl,za,"actor/i1",1,0,key(),2);assert(next.read().rank==0);}
+ // Recovery membership rotation invalidates even previously signed permits from unchanged slots.
+ const auto ml=dir+"/member-l",ma=dir+"/member-a";S::provision(ml,ma,"actor/i1",1,0,key());
+ const auto change=membership(ma,1,0,13);const auto old_recovery_permit=recovery(ma,1,1,1,2,1,2);
+ auto bad_change=change;bad_change.approvals[1]=bad_change.approvals[0];reject([&]{Base::rotate_recovery(ma,"actor/i1",1,0,bad_change);},"duplicate recovery signer");
+ bad_change=change;bad_change.next_signature[0]^=1;reject([&]{Base::rotate_recovery(ma,"actor/i1",1,0,bad_change);},"replacement proof denied");
+ reject([&]{Base::rotate_recovery(ma,"actor/i1",1,0,membership(ma,1,0,0));},"supervisor key cannot recover");
+ reject([&]{Base::rotate_recovery(ma,"actor/i1",1,0,membership(ma,1,0,11));},"recovery key reused");
+ for(int point=0;point<2;++point){pid_t p=fork();assert(p>=0);if(!p){try{AuthenticatedReceiptTestAccessV1::membership_crash(ma,change,point);_exit(98);}catch(...){_exit(99);}}int st=0;assert(waitpid(p,&st,0)==p&&WIFEXITED(st)&&WEXITSTATUS(st)==70+point);}
+ reject([&]{Base::rotate_recovery(ma,"actor/i1",1,0,change);},"recovery generation fenced");
+ reject([&]{Base::emergency_recover(ma,"actor/i1",1,0,old_recovery_permit);},"recovery generation fenced");
+ auto member_fresh=old_recovery_permit;member_fresh.recovery_generation=2;auto member_message=Base::recovery_message("actor/i1",1,0,member_fresh);member_fresh.next_signature=sign(member_message,1);member_fresh.approvals={RecoveryApprovalV1{0,sign(member_message,10)},RecoveryApprovalV1{1,sign(member_message,11)}};
+ reject([&]{Base::emergency_recover(ma,"actor/i1",1,0,member_fresh);},"recovery authorization denied");
+ member_fresh.approvals[0].signature=sign(member_message,13);
+ reject([&]{Base::rotate_supervisor(ma,"actor/i1",1,0,rotation(ma,1,0,10));},"recovery key cannot supervise");
+ reject([&]{Base::rotate_recovery(ma,"actor/i1",1,0,membership(ma,2,1,10,0,1,13,11));},"recovery key reused");
+ assert(Base::emergency_recover(ma,"actor/i1",1,0,member_fresh)==2);
+ {S next(ml,ma,"actor/i1",1,0,key(),2);assert(next.read().rank==0);}
  // Invalid initial trust separation is rejected.
  reject([&]{Base::provision(dir+"/bad-l",dir+"/bad-a","actor/i1",1,0,key(),token(1),instance(dir+"/bad-a"),public_key(),{public_key(10),public_key(10),public_key(12)});},"duplicate recovery key");
  reject([&]{Base::provision(dir+"/bad2-l",dir+"/bad2-a","actor/i1",1,0,key(),token(1),instance(dir+"/bad2-a"),public_key(),{public_key(0),public_key(11),public_key(12)});},"invalid recovery key");
