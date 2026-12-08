@@ -6,7 +6,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { spawnSync } from 'node:child_process';
+import { spawnSync, fork } from 'node:child_process';
 import test from 'node:test';
 
 const hash = value => createHash('sha256').update(JSON.stringify(value), 'utf8').digest('hex');
@@ -35,7 +35,12 @@ class Journal {
   append(stream, epoch, revision, id, delta, fault = null) {
     if (!validId(stream) || !validId(id) || !validEpoch(epoch) || !Number.isSafeInteger(revision) || revision < 0 || revision > LIMIT || !Number.isSafeInteger(delta) || Math.abs(delta)>1000) return {status:'INVALID'};
     const request=hash(['atto-journal-command-v1',stream,id,'counter.delta.v1',delta]);
-    this.db.exec('BEGIN IMMEDIATE');
+    // BEGIN failure is known not to have started this transaction. Never
+    // translate a post-BEGIN commit error into a definite non-commit.
+    try { this.db.exec('BEGIN IMMEDIATE'); } catch(e) {
+      const primary = Number.isInteger(e?.errcode) ? e.errcode & 255 : -1;
+      return {status: primary===5 || primary===6 ? 'BUSY' : 'UNKNOWN'};
+    }
     let committed=false;
     try {
       const finish = status => { this.db.exec('ROLLBACK'); return {status}; };
@@ -102,7 +107,63 @@ function withJournal(fn) {
   try { fn(j,path,()=>{j.close();j=new Journal(path);return j;}); }
   finally { j.close(); rmSync(dir,{recursive:true,force:true}); }
 }
-if(process.argv[2]==='child') {
+// Start independent processes behind an IPC barrier; each opens its own
+// SQLite connection. No in-process Promise scheduling masquerading as a race.
+async function race(path, commands) {
+  const children=[];
+  try {
+    const tasks=commands.map(command=>{
+      const child=fork(fileURLToPath(import.meta.url),['race-child',path],{stdio:['ignore','ignore','ignore','ipc']});
+      children.push(child);
+      let readyResolve, resultResolve, reject;
+      const ready=new Promise(r=>{readyResolve=r;});
+      const result=new Promise((r,j)=>{resultResolve=r;reject=j;});
+      let output;
+      child.on('message',msg=>{
+        if(msg?.ready===true)readyResolve();
+        else if(msg?.result)output=msg.result;
+      });
+      child.on('error',reject);
+      child.on('exit',(code,signal)=>{
+        if(code===0 && output)resultResolve(output);
+        else reject(Error('race child failed: '+code+'/'+signal));
+      });
+      return {child,ready,result,command};
+    });
+    const completed=Promise.all(tasks.map(t=>t.result));
+    // Observe early child failures even before the ready barrier completes.
+    const earlyFailure=completed.then(()=>{throw Error('children exited before barrier');});
+    let timer;
+    const deadline=new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('race timed out')),15000);});
+    try {
+      await Promise.race([Promise.all(tasks.map(t=>t.ready)),earlyFailure,deadline]);
+      for(const t of tasks)t.child.send(t.command);
+      return await Promise.race([completed,deadline]);
+    } finally {clearTimeout(timer);}
+  } finally {
+    await Promise.all(children.map(child=>{
+      if(child.exitCode!==null || child.signalCode!==null)return Promise.resolve();
+      return new Promise(resolve=>{child.once('exit',resolve);child.kill('SIGKILL');});
+    }));
+  }
+}
+async function withRaceJournal(fn) {
+  const dir=mkdtempSync(join(tmpdir(),'atto-journal-race-'));
+  const path=join(dir,'journal.db'); const j=new Journal(path);
+  try { await fn(j,path); } finally {j.close();rmSync(dir,{recursive:true,force:true});}
+}
+if(process.argv[2]==='race-child') {
+  const j=new Journal(process.argv[3]);
+  process.once('message',command=>{
+    let result;
+    if(command.kind==='rotate') result={installed:j.installEpoch('s',command.epoch)};
+    else if(command.kind==='append') result=j.append('s',command.epoch,command.revision,command.id,command.delta);
+    else throw Error('unknown race operation');
+    j.close();
+    process.send({result},()=>process.disconnect());
+  });
+  process.send({ready:true});
+} else if(process.argv[2]==='child') {
   const j=new Journal(process.argv[3]); j.append('tenant.account',1,0,'op1',7,process.argv[4]);
   throw Error('fault hook failed to kill child');
 } else {
@@ -148,5 +209,51 @@ if(process.argv[2]==='child') {
     for(let i=0;i<LIMIT;i++)assert.equal(j.append('s',1,i,'op'+i,1).status,'COMMITTED');
     assert.equal(j.append('s',1,LIMIT,'overflow',1).status,'LIMIT');assert.deepEqual(j.counts('s'),[LIMIT,LIMIT,LIMIT]);
     assert.deepEqual(j.recover('s'),{value:LIMIT,revision:LIMIT});
+  }));
+
+  test('two independent writers racing same revision commit exactly one event',async()=>withRaceJournal(async(j,path)=>{
+    j.installEpoch('s',1);
+    const results=await race(path,[
+      {kind:'append',epoch:1,revision:0,id:'a',delta:7},
+      {kind:'append',epoch:1,revision:0,id:'b',delta:8}
+    ]);
+    assert.deepEqual(results.map(r=>r.status).sort(),['COMMITTED','REVISION']);
+    assert.deepEqual(j.counts('s'),[1,1,1]);
+    assert.deepEqual(j.recover('s'),{value:results[0].status==='COMMITTED'?7:8,revision:1});
+  }));
+  test('concurrent duplicate commands produce exactly one logical effect',async()=>withRaceJournal(async(j,path)=>{
+    j.installEpoch('s',1);
+    const command={kind:'append',epoch:1,revision:0,id:'a',delta:7};
+    const results=await race(path,[command,command]);
+    assert.deepEqual(results.map(r=>r.status).sort(),['COMMITTED','DUPLICATE']);
+    assert(results.every(r=>r.seq===1));
+    assert.deepEqual(j.counts('s'),[1,1,1]);
+  }));
+  test('epoch rotation racing old append has only legal serialized outcomes',async()=>withRaceJournal(async(j,path)=>{
+    j.installEpoch('s',1);
+    const [append,rotate]=await race(path,[
+      {kind:'append',epoch:1,revision:0,id:'a',delta:7},
+      {kind:'rotate',epoch:2}
+    ]);
+    assert.equal(rotate.installed,true);
+    assert(['COMMITTED','STALE'].includes(append.status));
+    const committed=append.status==='COMMITTED';
+    assert.deepEqual(j.recover('s'),{value:committed?7:0,revision:committed?1:0});
+    assert.equal(j.append('s',1,0,'a',7).status,'STALE');
+    assert.equal(j.append('s',2,0,'a',7).status,committed?'DUPLICATE':'COMMITTED');
+    assert.deepEqual(j.counts('s'),[1,1,1]);
+  }));
+  test('lock contention at BEGIN returns BUSY without mutating durable state',()=>withJournal((j,path)=>{
+    j.installEpoch('s',1);
+    const other=new Journal(path);
+    try {
+      other.db.exec('PRAGMA busy_timeout=25');
+      j.db.exec('BEGIN IMMEDIATE');
+      try {assert.equal(other.append('s',1,0,'a',7).status,'BUSY');}
+      finally {j.db.exec('ROLLBACK');}
+      assert.deepEqual(j.counts('s'),[0,0,0]);
+      assert.equal(other.append('s',1,0,'a',7).status,'COMMITTED');
+      assert.deepEqual(j.counts('s'),[1,1,1]);
+    } finally {other.close();}
   }));
 }
