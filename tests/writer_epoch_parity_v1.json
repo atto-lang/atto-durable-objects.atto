@@ -208,6 +208,46 @@
         "ordinary callers cannot consume final emergency slot",
         "final recovery succeeds, further recovery fails closed"
       ]
+    },
+    {
+      "id": "DS43",
+      "name": "authorized recovery membership replacement",
+      "actions": [
+        "sign one-slot replacement with two current distinct recovery keys",
+        "supply replacement proof of possession",
+        "attempt duplicate approval, supervisor key assignment and historical recovery key reuse"
+      ],
+      "expect": [
+        "one atomic recovery generation advance",
+        "reject duplicate signer and cross-role or reused keys"
+      ]
+    },
+    {
+      "id": "DS44",
+      "name": "recovery membership crash and stale surviving quorum",
+      "actions": [
+        "sign emergency permit using two unchanged slots",
+        "crash before and after membership commit",
+        "submit original emergency permit"
+      ],
+      "expect": [
+        "rotation is atomic across crash",
+        "old generation rejected even with unchanged signers",
+        "writer epoch and history unchanged by rotation"
+      ]
+    },
+    {
+      "id": "DS45",
+      "name": "retired recovery key cannot regain authority",
+      "actions": [
+        "sign current-generation permit using retired slot key",
+        "attempt assign retired recovery key as supervisor",
+        "sign new permit using current recovery quorum"
+      ],
+      "expect": [
+        "retired signature and role reassignment denied",
+        "current quorum can recover"
+      ]
     }
   ],
   "receipt_requirements": [
