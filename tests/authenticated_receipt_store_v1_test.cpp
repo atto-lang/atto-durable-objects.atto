@@ -9,6 +9,7 @@
 using namespace ores::durable::crdt_v1;
 namespace ores::durable::crdt_v1 {
 struct AuthenticatedReceiptTestAccessV1 {
+ static I key_rotation(AuthenticatedReceiptStoreV1& s,const ReceiptKeyRotationV1& p,const AuthKeyV1& next,void(*hook)(int)=nullptr){return s.rotate_receipt_key_impl(p,next,hook);}
  static I timed_takeover(const std::string& l,const std::string& a,const AuthKeyV1& k,const TakeoverPermitV1& p,I now,void(*hook)(int)=nullptr){return AuthenticatedReceiptStoreV1::takeover_impl(l,a,"actor/i1",1,0,k,p,hook,now);}
  static I timed_rotation(const std::string& a,const SupervisorRotationV1& p,I now){return AuthenticatedReceiptStoreV1::rotate_impl(a,"actor/i1",1,0,p,nullptr,now);}
  static I timed_membership(const std::string& a,const RecoveryRotationV1& p,I now){return AuthenticatedReceiptStoreV1::rotate_recovery_impl(a,"actor/i1",1,0,p,nullptr,now);}
@@ -326,6 +327,27 @@ int main(){
  {Db d(xa,false);Stmt q(d,"SELECT watermark FROM admin_clock");assert(q.row()&&q.get(0)==120);}
  auto invalid=tp;invalid.window={0,901};reject([&]{(void)Base::permit_message("actor/i1",1,0,invalid);},"invalid administrative window");
  {S active(xl,xa,"actor/i1",1,0,key(),2);assert(active.read().rank==0);}
+ }
+ // Versioned HMAC cutover, historical validation and exact rotation reconciliation.
+ {
+ const auto kl=dir+"/key-l",ka=dir+"/key-a";S::provision(kl,ka,"actor/i1",1,0,key());
+ auto k2=key(),k3=key();k2[0]^=0x80;k3[0]^=0x40;
+ const auto make=[&](const AuthHeadV1& h,I gen,const AuthKeyV1& next,I epoch=1){ReceiptKeyRotationV1 p{instance(ka),h.mac,Base::receipt_key_digest(next),epoch,1,gen,h.rank,fixture_window,{}};p.signature=sign(Base::receipt_key_rotation_message("actor/i1",1,0,p),0);return p;};
+ AuthHeadV1 head{};{S x(kl,ka,"actor/i1",1,0,key(),1);x.apply("one",1);head=x.read();}
+ auto change=make(head,1,k2);
+ const auto status=[&](const ReceiptKeyRotationV1& p){return Base::receipt_key_rotation_status(ka,"actor/i1",1,0,instance(ka),Base::receipt_key_rotation_id("actor/i1",1,0,p));};
+ {S x(kl,ka,"actor/i1",1,0,key(),1);auto forged=change;forged.signature[0]^=1;reject([&]{x.rotate_receipt_key(forged,k2);},"receipt rotation authorization denied");reject([&]{x.rotate_receipt_key(change,k3);},"replacement receipt key mismatch");auto stale=change;stale.expected_mac=std::string(64,'0');stale.signature=sign(Base::receipt_key_rotation_message("actor/i1",1,0,stale),0);reject([&]{x.rotate_receipt_key(stale,k2);},"receipt rotation head changed");}
+ for(int point=0;point<2;++point){pid_t p=fork();assert(p>=0);if(!p){try{S x(kl,ka,"actor/i1",1,0,key(),1);if(point==0)AuthenticatedReceiptTestAccessV1::key_rotation(x,change,k2,[](int q){if(q==0)_exit(90);});else AuthenticatedReceiptTestAccessV1::key_rotation(x,change,k2,[](int q){if(q==1)_exit(91);});_exit(98);}catch(...){_exit(99);}}int st=0;assert(waitpid(p,&st,0)==p&&WIFEXITED(st)&&WEXITSTATUS(st)==90+point);assert(static_cast<bool>(status(change))==(point==1));}
+ assert(status(change)==2);
+ reject([&]{S x(kl,ka,"actor/i1",1,0,key(),1);},"receipt key generation unavailable");
+ reject([&]{Base x(kl,ka,"actor/i1",1,0,ReceiptKeysV1{key(),k3},1,token(1));},"receipt authentication failed");
+ {Base x(kl,ka,"actor/i1",1,0,ReceiptKeysV1{key(),k2},1,token(1));assert(x.read().mac==head.mac);assert((x.apply("one",1)==Pair{1,0}));auto empty=make(x.read(),2,k3);reject([&]{x.rotate_receipt_key(empty,k3);},"empty receipt key generation");assert((x.apply("two",-1)==Pair{1,1}));auto reused=make(x.read(),2,key());reject([&]{x.rotate_receipt_key(reused,key());},"receipt key reused");auto second=make(x.read(),2,k3);assert(x.rotate_receipt_key(second,k3)==3);assert(status(second)==3);reject([&]{x.apply("stale",1);},"receipt key generation unavailable");}
+ {Base x(kl,ka,"actor/i1",1,0,ReceiptKeysV1{key(),k2,k3},1,token(1));assert((x.apply("three",1)==Pair{2,1}));assert((x.apply("one",1)==Pair{1,0}));assert((x.apply("two",-1)==Pair{1,1}));}
+ backup(kl,dir+"/key-corrupt");{Db d(dir+"/key-corrupt",false);d.exec("UPDATE receipts SET mac=printf('%064d',0) WHERE rank=2");}
+ reject([&]{Base x(dir+"/key-corrupt",ka,"actor/i1",1,0,ReceiptKeysV1{key(),k2,k3},1,token(1));},"receipt authentication failed");
+ assert(Base::takeover(kl,ka,"actor/i1",1,0,ReceiptKeysV1{key(),k2,k3},permit(ka,"actor/i1",1,0,1,token(2)))==2);
+ {Base x(kl,ka,"actor/i1",1,0,ReceiptKeysV1{key(),k2,k3},2,token(2));assert(x.read().rank==3);}
+ assert(status(change)==2);
  }
  // Invalid initial trust separation is rejected.
  reject([&]{Base::provision(dir+"/bad-l",dir+"/bad-a","actor/i1",1,0,key(),token(1),instance(dir+"/bad-a"),public_key(),{public_key(10),public_key(10),public_key(12)});},"duplicate recovery key");
