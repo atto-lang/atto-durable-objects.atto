@@ -1,0 +1,40 @@
+name: SQLite event journal reference (host only)
+on:
+  push:
+    branches: [draft/event-journal-sqlite-reference-v1]
+  pull_request:
+    paths:
+      - 'tests/event_journal_sqlite_reference_v1.mjs'
+      - '.github/workflows/event-journal-sqlite-reference.yml'
+permissions:
+  contents: read
+jobs:
+  journal:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Refuse external repository heads before checkout
+        env:
+          SOURCE_REPO: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
+        run: test "$SOURCE_REPO" = "$GITHUB_REPOSITORY"
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22.16.0'
+          check-latest: false
+      - name: Execute exact-head host reference with seven named tests
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          git rev-parse HEAD HEAD^{tree}
+          git hash-object tests/event_journal_sqlite_reference_v1.mjs
+          node --version
+          node --test tests/event_journal_sqlite_reference_v1.mjs | tee /tmp/journal-tests.log
+          grep -Fx '# tests 7' /tmp/journal-tests.log
+          grep -Fx '# pass 7' /tmp/journal-tests.log
+          grep -Fx '# fail 0' /tmp/journal-tests.log
