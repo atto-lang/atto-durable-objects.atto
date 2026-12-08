@@ -22,6 +22,11 @@ jobs:
           test -z "$(git status --porcelain --untracked-files=all)"
       - name: Install SQLite development library
         run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
+      - name: Execute focused history guard under sanitizers
+        run: |
+          set -euo pipefail
+          g++ -std=c++17 -O1 -g -Wall -Wextra -Wpedantic -Werror -UNDEBUG -fsanitize=address,undefined -fno-omit-frame-pointer -no-pie -Inative/include native/tests/snapshot_admission_v1_test.cpp -lsqlite3 -o "$RUNNER_TEMP/snapshot-history"
+          ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 timeout 30 "$RUNNER_TEMP/snapshot-history"
       - name: Configure
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
       - name: Build
