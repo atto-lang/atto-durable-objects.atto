@@ -13,9 +13,9 @@ expected="${EXPECTED_HEAD:-}"
 
 # Git control variables can redirect rev-parse to an unrelated repository.
 # A source checkout must not borrow identity from the caller environment.
-while IFS='=' read -r name _; do
+while IFS='=' read -r -d '' name _; do
   [[ "$name" != GIT_* ]] || fail "inherited Git control environment"
-done < <(env)
+done < <(env -0)
 
 root="$(pwd -P)"
 actual_root="$(/usr/bin/git -C "$root" rev-parse --show-toplevel 2>/dev/null)" ||
@@ -74,6 +74,17 @@ while IFS= read -r -d '' item; do
   blob="${type_and_oid##* }"
   [[ "$type" == blob && "$blob" =~ ^[0-9a-f]{40}$ && -n "$path" ]] ||
     fail "invalid tracked Git blob"
+  # A tracked file can retain matching bytes through a replaced parent
+  # directory symlink. Reject ancestor traversal before hashing any file.
+  ancestor="${path%/*}"
+  if [[ "$ancestor" != "$path" ]]; then
+    while :; do
+      [[ -d "$root/$ancestor" && ! -L "$root/$ancestor" ]] ||
+        fail "tracked source parent is not a physical directory"
+      [[ "$ancestor" == */* ]] || break
+      ancestor="${ancestor%/*}"
+    done
+  fi
   case "$mode" in
     100644|100755)
       [[ -f "$root/$path" && ! -L "$root/$path" ]] ||
