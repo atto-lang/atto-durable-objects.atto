@@ -1,6 +1,6 @@
 # Durable distributed state v0 (proposal)
 
-Status: design contract only. No consensus/runtime implementation is claimed.
+Status: design contract plus executable same-host CRDT reference; no consensus or compiled guest runtime implementation is claimed.
 
 ## Scope and boundary
 
@@ -35,3 +35,22 @@ Use linearizability histories for completed requests and committed-prefix checks
 ## Evidence boundary
 
 This proposal does not implement a storage adapter or prove Raft. The consensus library/version, WAL implementation, local database transaction boundary and supported durability guarantees remain explicit implementation decisions. Keep draft until executable failure-injection tests and exact-head CI receipts exist.
+
+
+## Executable local CRDT reference (2026-12-07)
+
+The separate eventual-consistency profile now has a standalone C++17/SQLite host implementation and executable process fixture in `tests/persistent_crdt_sqlite_v1.cpp`. It uses two distinct databases and two fixed writer identities. Each database persists its scope/incarnation, configuration and writer identity, both PN components, and local stable-operation receipts. A local increment/decrement and its immutable receipt are one BEGIN IMMEDIATE transaction. Matching retry returns the original component pair; a different delta under the same ID is rejected. Remote delivery may only update the remote writer's pair, via componentwise max; it cannot mutate the local component. A trusted caller supplies authenticated writer identity; this is not transport authentication. Receipt quota is 4096; exhaustion fails closed, with no automatic compaction or identity reuse.
+
+### Invariant argument (conditional on trusted atomic storage)
+
+For each local writer w, let R_w be the set of durably committed operation IDs, P_w the count of +1 operations and N_w the count of -1 operations in R_w. Initially all are zero. A new operation changes exactly one component by one and inserts exactly one receipt in the same transaction; a duplicate or conflicting operation does not modify either. A crash before commit restores the prior pair and receipt set; a crash after commit leaves both. Induction over transactions establishes P_w = count_plus(R_w), N_w = count_minus(R_w). This requires a non-reused writer identity and no rollback of the database to an older image.
+
+For fixed configuration, componentwise max on the nonnegative component vectors is associative, commutative and idempotent because max has these properties independently on every coordinate. Each valid local increment is inflationary in the component-vector partial order. Given eventual delivery of the same terminal component vectors to every replica, all replicas reach the coordinatewise supremum. The numerical PN value is a projection, not itself monotone. This argument does not establish a linearizable distributed balance, network delivery liveness, authentication, or dynamic membership safety.
+
+### Evidence
+
+The exact standalone source blob `d216b5ec184d7b7cd83ce820563c0a8e3731f970` was built and executed locally using GCC 14.2 strict C++17 and Clang 17 ASan/UBSan against SQLite 3.46.1. Forked process exits before and after commit, reopen, lost reply retry, original receipt, conflicting ID, stale and duplicate images, wrong scope/config/writer, out-of-range component and missing receipt rejection are exercised. This is exact-file host evidence, not a complete repository build or guest/provider proof. Dedicated hosted GCC/Clang sanitizer jobs are added; inspect their actual steps before qualification.
+
+### Remaining limits
+
+The reference lives in a standalone test translation unit, not a reusable runtime API. Full corruption detection, receipt-history chain validation, coordinated writer incarnation allocation, rollback protection against restored backups, actual multi-host transport, authorization, disk failure and power-loss qualification remain open. Keep the strong-consistency Raft track separate; no consensus implementation is supplied.
