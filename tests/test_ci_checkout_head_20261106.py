@@ -188,6 +188,29 @@ class ExactSourceCheckoutGate(unittest.TestCase):
         result = self.check(self.head)
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_matching_bytes_through_parent_symlink_are_denied(self):
+        folder = self.root / "nested"
+        folder.mkdir()
+        (folder / "code.atto").write_text("safe\n", encoding="utf-8")
+        self.git("add", "nested/code.atto")
+        self.git("commit", "-qm", "tracked nested source")
+        self.head = self.git("rev-parse", "HEAD").stdout.strip()
+        external = Path(self.temporary.name) / "outside"
+        folder.rename(external)
+        folder.symlink_to(external, target_is_directory=True)
+        result = self.check(self.head)
+        self.assertEqual(result.returncode, 65, result.stdout + result.stderr)
+        self.assertNotIn("EXACT_SOURCE_HEAD=", result.stdout)
+
+    def test_multiline_environment_cannot_hide_git_redirect(self):
+        result = self.check(self.head, inherited={"GIT_CONFIG_COUNT": "0", "CI_MULTILINE": "one\nGIT_FAKE=two"})
+        self.assertEqual(result.returncode, 65)
+        self.assertIn("inherited Git control environment", result.stderr)
+
+    def test_non_git_multiline_environment_is_not_a_git_variable(self):
+        result = self.check(self.head, inherited={"CI_MULTILINE": "one\nGIT_FAKE=two"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_untracked_symlink_is_denied(self):
         (self.root / "foreign.atto").symlink_to("source.atto")
         self.assert_dirty_denied()
