@@ -1,5 +1,8 @@
 #include "ores/durable/primary_backup_store_v1.hpp"
 #include <cassert>
+#include <csignal>
+#include <cerrno>
+#include <cstdlib>
 #include <filesystem>
 #include <stdexcept>
 #include <string>
@@ -51,5 +54,45 @@ int main(){
  assert(sqlite3_close(raw)==SQLITE_OK);
  bool mismatch=false;try{(void)b.commit(t,11004,0,"deposit-2","amount=5","payment.v1","ignored","event-2","ignored");}catch(const std::logic_error& e){mismatch=std::string(e.what()).find("outbox event")!=std::string::npos;}assert(mismatch);
  assert(b.snapshot(key).revision==2);}
+ // Real competing processes contend for a single expired lease. They use
+ // separate connections and the same owner label; exactly one may acquire.
+ const PrimaryBackupKeyV1 race_key{"tenant-1","payments","PaymentActor","race"};
+ {PrimaryBackupStoreV1 s(db);s.register_actor(race_key,"payment.v1","0");
+  auto t=s.claim(race_key,"previous",12000,1000);
+  assert(s.commit(t,12001,0,"first","amount=1","payment.v1","1","first","one").revision==1);}
+ int gate[2];assert(pipe(gate)==0);
+ pid_t racers[2]={};
+ for(int i=0;i<2;++i){
+  racers[i]=fork();assert(racers[i]>=0);
+  if(racers[i]==0){
+   close(gate[1]);char signal=0;
+   ssize_t n;do{n=read(gate[0],&signal,1);}while(n<0&&errno==EINTR);
+   close(gate[0]);if(n!=1)_exit(71);
+   try{PrimaryBackupStoreV1 s(db);auto t=s.claim(race_key,"same-owner",13000,1000);
+    if(t.epoch!=2)_exit(72);
+    auto r=s.commit(t,13000,1,"second","amount=1","payment.v1","2","second","two");
+    if(r.duplicate||r.revision!=2)_exit(73);
+    // Simulate a committed result that is never delivered to the client.
+    raise(SIGKILL);_exit(74);
+   }catch(const PrimaryBackupLeaseBusyV1&){_exit(20);}
+   catch(...){_exit(75);}
+  }
+ }
+ close(gate[0]);assert(write(gate[1],"xx",2)==2);close(gate[1]);
+ int killed=0,busy_count=0;
+ for(pid_t p:racers){int status=0;assert(waitpid(p,&status,0)==p);
+  if(WIFSIGNALED(status)&&WTERMSIG(status)==SIGKILL)++killed;
+  else if(WIFEXITED(status)&&WEXITSTATUS(status)==20)++busy_count;
+  else assert(false&&"unexpected contender result");
+ }
+ assert(killed==1&&busy_count==1);
+ {PrimaryBackupStoreV1 s(db);
+  auto before=s.snapshot(race_key);assert(before.epoch==2&&before.revision==2&&before.state=="2");
+  bool busy=false;try{(void)s.claim(race_key,"replacement",13999,1000);}catch(const PrimaryBackupLeaseBusyV1&){busy=true;}assert(busy);
+  auto replacement=s.claim(race_key,"replacement",14000,1000);assert(replacement.epoch==3);
+  auto retry=s.commit(replacement,14001,0,"second","amount=1","payment.v1","ignored","second","ignored");
+  assert(retry.duplicate&&retry.revision==2&&retry.reply=="two");
+  auto final=s.snapshot(race_key);assert(final.revision==2&&final.state=="2");
+ }
  std::filesystem::remove_all(dir);
 }
