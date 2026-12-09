@@ -24,6 +24,16 @@ namespace ores::durable {
 struct SyncKey {
     std::string tenant, name_space, actor_type, object_id;
 };
+// Trusted host reference: receipt is not an authenticated capability.
+struct SyncLeaseV1 {
+    SyncKey key;
+    std::string owner;
+    std::int64_t epoch, deadline;
+};
+struct SyncLeaseUseV1 {
+    SyncLeaseV1 receipt;
+    std::int64_t now;
+};
 struct SyncSnapshot {
     std::int64_t epoch = 0;
     std::int64_t revision = 0;
@@ -187,6 +197,13 @@ public:
                  "pruned_through INTEGER NOT NULL DEFAULT 0 CHECK(pruned_through>=0),"
                  "schema_fp TEXT NOT NULL DEFAULT '', snapshot BLOB NOT NULL DEFAULT X'',"
                  "PRIMARY KEY(tenant,space,actor_type,id)) WITHOUT ROWID");
+            exec("CREATE TABLE IF NOT EXISTS sync_leases_v1("
+                 "tenant TEXT NOT NULL, space TEXT NOT NULL, actor_type TEXT NOT NULL, id TEXT NOT NULL,"
+                 "owner TEXT NOT NULL, deadline INTEGER NOT NULL CHECK(deadline>0),"
+                 "PRIMARY KEY(tenant,space,actor_type,id),"
+                 "FOREIGN KEY(tenant,space,actor_type,id) REFERENCES sync_objects(tenant,space,actor_type,id)) WITHOUT ROWID");
+            exec("CREATE TABLE IF NOT EXISTS sync_lease_clock_v1(singleton INTEGER PRIMARY KEY CHECK(singleton=1), now INTEGER NOT NULL CHECK(now>=0))");
+            exec("INSERT OR IGNORE INTO sync_lease_clock_v1 VALUES(1,0)");
             exec("CREATE TABLE IF NOT EXISTS sync_operations("
                  "tenant TEXT NOT NULL, space TEXT NOT NULL, actor_type TEXT NOT NULL, id TEXT NOT NULL,"
                  "op_id TEXT NOT NULL, command BLOB NOT NULL, schema_fp TEXT NOT NULL, revision INTEGER NOT NULL, reply BLOB NOT NULL,"
@@ -521,6 +538,56 @@ public:
         tx.commit();return expected_version+1;
     }
 
+    // Experimental direct-state-only leased profile. Creates fresh actors only;
+    // existing legacy state cannot be silently converted. Same-host trusted clock.
+    SyncLeaseV1 claim_leased_v1(const SyncKey& key,std::string_view owner,
+                               std::int64_t now,std::int64_t duration) {
+        validate_key(key);label(owner);lease_time_v1(now,duration);
+        std::lock_guard<std::mutex> lock(mu_);
+        observe_lease_clock_v1(now);
+        Tx tx(*this);lease_clock_v1(now);
+        std::int64_t epoch=0;
+        {
+            Statement q(db_,"SELECT epoch FROM sync_objects WHERE tenant=? AND space=? AND actor_type=? AND id=?");
+            bind_key(q,key);if(q.step()==SQLITE_ROW)epoch=q.number(0);
+        }
+        const auto lease=lease_row_v1(key);
+        if(epoch!=0 && !lease)throw std::logic_error("legacy actor cannot adopt leased profile");
+        if(lease && lease->second>now)throw std::logic_error("active lease busy");
+        if(epoch==std::numeric_limits<std::int64_t>::max())throw std::overflow_error("lease epoch exhausted");
+        ++epoch;
+        {
+            Statement w(db_,"INSERT INTO sync_objects(tenant,space,actor_type,id,epoch) VALUES(?,?,?,?,?) "
+                            "ON CONFLICT(tenant,space,actor_type,id) DO UPDATE SET epoch=excluded.epoch");
+            bind_key(w,key);w.i64(5,epoch);w.done();
+        }
+        {
+            Statement q(db_,"SELECT COUNT(*) FROM sync_objects");
+            if(q.step()!=SQLITE_ROW||q.number(0)>static_cast<std::int64_t>(limits_.actor_keys_per_database))
+                throw std::length_error("actor quota exhausted");
+        }
+        {
+            Statement w(db_,"INSERT INTO sync_leases_v1 VALUES(?,?,?,?,?,?) ON CONFLICT(tenant,space,actor_type,id) "
+                            "DO UPDATE SET owner=excluded.owner,deadline=excluded.deadline");
+            bind_key(w,key);w.text(5,owner);w.i64(6,now+duration);w.done();
+        }
+        (void)snapshot_locked(key,true);
+        tx.commit();return {key,std::string(owner),epoch,now+duration};
+    }
+    SyncLeaseV1 renew_leased_v1(const SyncLeaseV1& receipt,std::int64_t now,std::int64_t duration) {
+        validate_key(receipt.key);label(receipt.owner);lease_time_v1(now,duration);
+        std::lock_guard<std::mutex> lock(mu_);
+        observe_lease_clock_v1(now);Tx tx(*this);
+        const SyncLeaseUseV1 use{receipt,now};
+        const auto s=snapshot_locked(receipt.key,true);
+        require_lease_v1(receipt.key,s.epoch,&use);
+        if(now+duration<receipt.deadline)throw std::logic_error("lease renewal cannot shorten");
+        Statement w(db_,"UPDATE sync_leases_v1 SET deadline=? WHERE tenant=? AND space=? AND actor_type=? AND id=?");
+        w.i64(1,now+duration);bind_key(w,receipt.key,2);w.done();
+        if(sqlite3_changes(db_)!=1)throw std::logic_error("lost lease renewal");
+        tx.commit();return {receipt.key,receipt.owner,receipt.epoch,now+duration};
+    }
+
     // Called only by a trusted controller that has already established writer
     // authority. Bumping an epoch is NOT itself distributed leader election.
     void activate(const SyncKey& key, std::int64_t epoch) {
@@ -584,7 +651,7 @@ public:
     SyncSnapshot snapshot(const SyncKey& key) {
         validate_key(key);
         std::lock_guard<std::mutex> lock(mu_);
-        return snapshot_locked(key);
+        return snapshot_locked(key,true); // diagnostic; not a lease grant
     }
 
     // Read-only receipt resolution before speculative guest execution. The
@@ -595,14 +662,17 @@ public:
                                             std::string_view command,
                                             std::string_view schema_fp,
                                             const SyncAlarmChange* change=nullptr,
-                                            const SyncSnapshot* expected_snapshot=nullptr) {
+                                            const SyncSnapshot* expected_snapshot=nullptr,
+                                            const SyncLeaseUseV1* lease_use=nullptr) {
         validate_key(key); label(operation_id); label(schema_fp);
         validate_alarm_change(change);
         bounded(command, limits_.command_bytes);
         if (epoch <= 0) throw std::invalid_argument("invalid epoch");
         std::lock_guard<std::mutex> lock(mu_);
-        Tx tx(*this, false);
-        const auto observed=snapshot_locked(key);
+        if(lease_use)observe_lease_clock_v1(lease_use->now);
+        Tx tx(*this,lease_use!=nullptr);
+        const auto observed=snapshot_locked(key,lease_use!=nullptr);
+        require_lease_v1(key,observed.epoch,lease_use);
         if (observed.epoch != epoch) throw std::logic_error("stale writer epoch");
         require_snapshot_identity(observed,expected_snapshot);
         std::optional<SyncCommit> replay;
@@ -1290,7 +1360,8 @@ public:
                       bool inject_precommit_failure = false,
                       const SyncAlarm* alarm = nullptr, std::int64_t now_ms = 0,
                       const SyncMail* mail = nullptr,const SyncAlarmChange* change=nullptr,
-                      const SyncSnapshot* expected_snapshot=nullptr) {
+                      const SyncSnapshot* expected_snapshot=nullptr,
+                      const SyncLeaseUseV1* lease_use=nullptr) {
         validate_key(key); label(operation_id); label(schema_fp);
         validate_alarm_change(change);
         const auto effect=mail?mail_alarm_effect(command):std::optional<SyncMailAlarm>{};
@@ -1321,8 +1392,11 @@ public:
         bounded(reply, limits_.reply_bytes);
         if (expected_revision < 0 || epoch <= 0) throw std::invalid_argument("invalid expected revision / epoch");
         std::lock_guard<std::mutex> lock(mu_);
+        if(lease_use)observe_lease_clock_v1(lease_use->now);
         Tx tx(*this);
-        const auto old = snapshot_locked(key);
+        const auto old = snapshot_locked(key,lease_use!=nullptr);
+        require_lease_v1(key,old.epoch,lease_use);
+        if(lease_use && (mail||alarm||change))throw std::logic_error("leased mailbox/alarm integration not supported");
         if (old.epoch != epoch) throw std::logic_error("stale writer epoch");
         require_snapshot_identity(old,expected_snapshot);
         {
@@ -1922,7 +1996,40 @@ private:
                         observed.schema!=expected->schema || observed.bytes!=expected->bytes))
             throw std::logic_error("snapshot identity changed during actor turn");
     }
-    SyncSnapshot snapshot_locked(const SyncKey& key) {
+    static void lease_time_v1(std::int64_t now,std::int64_t duration) {
+        if(now<0||duration<=0||duration>60000||now>std::numeric_limits<std::int64_t>::max()-duration)
+            throw std::invalid_argument("invalid lease time");
+    }
+    void lease_clock_v1(std::int64_t now) {
+        if(now<0)throw std::invalid_argument("invalid lease time");
+        {
+            Statement q(db_,"SELECT now FROM sync_lease_clock_v1 WHERE singleton=1");
+            if(q.step()!=SQLITE_ROW||now<q.number(0))throw std::logic_error("lease clock rollback");
+        }
+        Statement w(db_,"UPDATE sync_lease_clock_v1 SET now=? WHERE singleton=1");
+        w.i64(1,now);w.done();
+    }
+    void observe_lease_clock_v1(std::int64_t now) {
+        Tx tx(*this);lease_clock_v1(now);tx.commit();
+    }
+    std::optional<std::pair<std::string,std::int64_t>> lease_row_v1(const SyncKey& key) {
+        Statement q(db_,"SELECT owner,deadline FROM sync_leases_v1 WHERE tenant=? AND space=? AND actor_type=? AND id=?");
+        bind_key(q,key);if(q.step()!=SQLITE_ROW)return std::nullopt;
+        return std::make_pair(q.str(0),q.number(1));
+    }
+    void require_lease_v1(const SyncKey& key,std::int64_t epoch,const SyncLeaseUseV1* use) {
+        const auto row=lease_row_v1(key);
+        if(!row && !use)return;
+        if(!row||!use)throw std::logic_error("leased profile requires current receipt");
+        const auto& r=use->receipt;
+        lease_clock_v1(use->now);
+        if(r.key.tenant!=key.tenant||r.key.name_space!=key.name_space||
+           r.key.actor_type!=key.actor_type||r.key.object_id!=key.object_id||
+           r.owner!=row->first||r.epoch!=epoch||r.deadline!=row->second||use->now>=r.deadline)
+            throw std::logic_error("stale lease receipt");
+    }
+    SyncSnapshot snapshot_locked(const SyncKey& key,bool allow_leased=false) {
+        if(!allow_leased && lease_row_v1(key))throw std::logic_error("leased profile requires current receipt");
         Statement s(db_, snapshot_admission_v1::query);
         bind_key(s,key);
         if (s.step()!=SQLITE_ROW) throw std::logic_error("sync actor missing");
