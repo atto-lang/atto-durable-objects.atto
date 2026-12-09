@@ -2,6 +2,7 @@
 #include "ores/durable/actor_sync.hpp"
 #include "ores/durable/controller_lock_v1.hpp"
 #include "ores/durable/counter_turn.hpp"
+#include "ores/durable/counter_directory.hpp"
 #include <cassert>
 #include <csignal>
 #include <cerrno>
@@ -390,5 +391,49 @@ int main(){
   assert(second.kind==Kind::committed&&second.receipt&&second.receipt->reply=="5"&&launches==2);
   assert(CounterTurn::pump_guarded_mail_v1(s,t,guest,clock).kind==Kind::idle);
  }
+ // Opt-in directory uses the existing bounded executor and the store's
+ // single controller guard. Recover a prior controller's durable attempt.
+ const auto directory_db=std::string(dir)+"/guarded-directory.sqlite";
+ const SyncKey dk{"tenant","ns","Counter","directory"};
+ const SyncKey forbidden{"other","ns","Counter","forbidden"};
+ const std::string manifest="guarded-directory-test-v1";
+ {
+  SqliteActorSync s(directory_db,{},true);
+  s.bind_deployment(manifest);
+  auto t=s.claim_leased_v1(dk,"old",1,10);
+  SyncLeaseUseV1 use{t,2};
+  assert(s.admit_mail(dk,t.epoch,"old-work","1:2",CounterTurn::schema,"",&use).sequence>0);
+  auto m=s.pending_leased_mail_v1(use);assert(m);
+  (void)s.begin_mail(*m,t.epoch,2,&use);
+ }
+ int directory_calls=0;
+ auto runner=CounterDirectory::KeyedGuest([&](const SyncKey& k,auto n,auto op,auto d){
+  assert(k.object_id==dk.object_id&&op==1);
+  assert(CounterDirectory::current_guest_guard_fd()>=0);
+  assert(CounterDirectory::current_guest_deployment_matches(manifest));
+  ++directory_calls;return n+d;
+ });
+ auto allow=CounterDirectory::Authorize([](const SyncKey& k){return k.tenant=="tenant";});
+ {
+  CounterDirectory directory(directory_db,runner,allow,16,4,1,{}, {}, {},manifest,false,{},false,{},true);
+  denied([&]{(void)directory.claim_guarded_v1(forbidden,"new",60000);});
+  denied([&]{(void)directory.send(dk,"legacy",1,1).get();});
+  auto t=directory.claim_guarded_v1(dk,"new",10000).get();
+  assert(t.epoch==2);
+  auto renewed=directory.renew_guarded_v1(t,60000).get();
+  denied([&]{(void)directory.pump_guarded_v1(t).get();});
+  assert(directory.admit_guarded_v1(renewed,"new-work",1,3).get().sequence>0);
+  auto recovery=directory.pump_guarded_v1(renewed).get();
+  assert(recovery.kind==Kind::retry_scheduled&&!recovery.receipt&&directory_calls==0);
+  std::this_thread::sleep_for(std::chrono::milliseconds(150));
+  auto first=directory.pump_guarded_v1(renewed);
+  auto second=directory.pump_guarded_v1(renewed);
+  auto r1=first.get();auto r2=second.get();
+  assert(r1.kind==Kind::committed&&r1.receipt&&r1.receipt->reply=="2");
+  assert(r2.kind==Kind::committed&&r2.receipt&&r2.receipt->reply=="5");
+  assert(directory_calls==2);
+  assert(directory.pump_guarded_v1(renewed).get().kind==Kind::idle);
+ }
+ {SqliteActorSync s(directory_db);assert(s.snapshot(dk).revision==2&&s.snapshot(dk).bytes=="5");}
  std::filesystem::remove_all(dir);
 }
