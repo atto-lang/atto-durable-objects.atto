@@ -209,6 +209,45 @@ public:
             schema,state,reply,false,nullptr,publish.now,&started,nullptr,&snapshot,&publish);
     }
 
+    // One bounded scheduling step for a single guarded actor. The caller
+    // supplies the exclusive actor turn permit and a live lease. No hidden
+    // retry loop, renewal, or worker launch on a recovery-only step.
+    enum class GuardedStepKindV1 { idle, committed, retry_scheduled, dead_letter };
+    struct GuardedStepV1 {
+        GuardedStepKindV1 kind;
+        std::optional<SyncCommit> receipt;
+    };
+    template<class Guest,class TrustedClock>
+    static GuardedStepV1 pump_guarded_mail_v1(SqliteActorSync& store,
+            const SyncLeaseV1& lease,Guest&& guest,TrustedClock&& clock) {
+        (void)store.leased_controller_guard_fd_v1();
+        if(lease.key.actor_type!="Counter")throw std::invalid_argument("unexpected guarded actor type");
+        const SyncLeaseUseV1 observed{lease,clock()};
+        const auto pending=store.pending_leased_mail_v1(observed);
+        if(!pending)return {GuardedStepKindV1::idle,std::nullopt};
+        if(pending->schema!=schema || !pending->principal.empty() ||
+           pending->command.size()<3 || pending->command[1]!=':' ||
+           (pending->command[0]!='1' && pending->command[0]!='2') ||
+           SqliteActorSync::mail_alarm_effect(pending->command))
+            throw std::logic_error("unsupported guarded counter envelope");
+        const auto op=pending->command[0]-'0';
+        const auto delta=decode(std::string_view(pending->command).substr(2));
+        if((op==1&&delta<=0)||(op==2&&delta!=0))
+            throw std::logic_error("invalid persisted guarded counter delta");
+        if(pending->attempt_epoch!=0) {
+            // The storage primitive checks exact attempt provenance and a
+            // strictly older generation. Same-generation attempts fail closed.
+            const SyncLeaseUseV1 retirement{lease,clock()};
+            const bool dead=store.recover_retired_mail_v1(*pending,retirement);
+            return {dead?GuardedStepKindV1::dead_letter:GuardedStepKindV1::retry_scheduled,
+                    std::nullopt};
+        }
+        auto receipt=run_guarded_mail_v1(store,*pending,lease,
+                    std::forward<Guest>(guest),clock);
+        if(!receipt)throw std::logic_error("guarded turn returned no receipt");
+        return {GuardedStepKindV1::committed,std::move(receipt)};
+    }
+
     // Durable command encoding is canonical and bounded before guest entry.
     template<class Guest>
     static std::optional<SyncCommit> run_mail(SqliteActorSync& store,const SyncMail& mail,
