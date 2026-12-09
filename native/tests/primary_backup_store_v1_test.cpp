@@ -435,5 +435,58 @@ int main(){
   assert(directory.pump_guarded_v1(renewed).get().kind==Kind::idle);
  }
  {SqliteActorSync s(directory_db);assert(s.snapshot(dk).revision==2&&s.snapshot(dk).bytes=="5");}
+ // Renewal and pumping share a bounded tick; unknown guest results retain
+ // the replacement receipt without falsely reporting a successful turn.
+ const auto tick_db=std::string(dir)+"/guarded-tick.sqlite";
+ const SyncKey tick_key{"tenant","ns","Counter","tick"};
+ int tick_entries=0;
+ {
+  SqliteActorSync s(tick_db,{},true);
+  auto t=s.claim_leased_v1(tick_key,"A",1,10);
+  std::int64_t now=2;auto clock=[&]{return now;};
+  auto good=[&](auto n,auto op,auto d){++tick_entries;assert(op==1);return n+d;};
+  auto idle=CounterTurn::tick_guarded_mail_v1(s,t,20,5,good,clock);
+  assert(!idle.renewed&&idle.step&&idle.step->kind==Kind::idle&&!idle.unresolved&&tick_entries==0);
+  now=6;SyncLeaseUseV1 use{t,now};
+  assert(s.admit_mail(tick_key,t.epoch,"a","1:2",CounterTurn::schema,"",&use).sequence>0);
+  auto first=CounterTurn::tick_guarded_mail_v1(s,t,20,5,good,clock);
+  assert(first.renewed&&first.lease.deadline==26&&first.step&&first.step->receipt&&first.step->receipt->reply=="2"&&!first.unresolved);
+  denied([&]{(void)CounterTurn::tick_guarded_mail_v1(s,t,20,5,good,clock);});
+  assert(tick_entries==1);
+  now=21;use={first.lease,now};
+  assert(s.admit_mail(tick_key,t.epoch,"b","1:3",CounterTurn::schema,"",&use).sequence>0);
+  auto uncertain=CounterTurn::tick_guarded_mail_v1(s,first.lease,20,5,
+      [&](auto,auto,auto)->std::int64_t{++tick_entries;throw std::runtime_error("guest result unknown");},clock);
+  assert(uncertain.renewed&&uncertain.lease.deadline==41&&!uncertain.step&&uncertain.unresolved);
+  assert(s.snapshot(tick_key).revision==1&&tick_entries==2);
+  denied([&]{(void)CounterTurn::tick_guarded_mail_v1(s,first.lease,20,5,good,clock);});
+  auto blocked=CounterTurn::tick_guarded_mail_v1(s,uncertain.lease,20,5,good,clock);
+  assert(!blocked.renewed&&!blocked.step&&blocked.unresolved&&tick_entries==2);
+  now=41;
+  denied([&]{(void)CounterTurn::tick_guarded_mail_v1(s,uncertain.lease,20,5,good,clock);});
+  now=40;
+  denied([&]{(void)CounterTurn::tick_guarded_mail_v1(s,uncertain.lease,20,5,good,clock);});
+ }
+ {
+  SqliteActorSync s(tick_db,{},true);
+  auto t=s.claim_leased_v1(tick_key,"B",41,1000);
+  std::int64_t now=42;auto clock=[&]{return now;};
+  auto good=[&](auto n,auto op,auto d){++tick_entries;assert(op==1);return n+d;};
+  auto recovery=CounterTurn::tick_guarded_mail_v1(s,t,1000,500,good,clock);
+  assert(!recovery.renewed&&recovery.step&&recovery.step->kind==Kind::retry_scheduled&&tick_entries==2);
+  now=142;
+  auto completed=CounterTurn::tick_guarded_mail_v1(s,t,1000,500,good,clock);
+  assert(completed.step&&completed.step->receipt&&completed.step->receipt->reply=="5"&&tick_entries==3);
+ }
+ // Exercise the public directory tick through the existing worker queue.
+ const auto tick_directory_db=std::string(dir)+"/guarded-tick-directory.sqlite";
+ {
+  CounterDirectory directory(tick_directory_db,runner,allow,16,4,1,{}, {}, {},manifest,false,{},false,{},true);
+  auto t=directory.claim_guarded_v1(dk,"tick",10000).get();
+  assert(directory.admit_guarded_v1(t,"one",1,2).get().sequence>0);
+  auto result=directory.tick_guarded_v1(t,60000,20000).get();
+  assert(result.renewed&&result.lease.deadline>t.deadline&&result.step&&result.step->receipt&&result.step->receipt->reply=="2"&&!result.unresolved);
+  denied([&]{(void)directory.tick_guarded_v1(t,60000,20000).get();});
+ }
  std::filesystem::remove_all(dir);
 }
