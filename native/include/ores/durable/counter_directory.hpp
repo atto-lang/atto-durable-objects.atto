@@ -695,6 +695,7 @@ public:
         if(!supervised_v1_.empty()||supervisor_stop_v1_)
             throw std::logic_error("guarded supervisor already registered or stopped");
         const auto id=identity(receipt.key);
+        (void)store_.pending_leased_mail_v1(SyncLeaseUseV1{receipt,unix_ms()});
         supervised_v1_.emplace(id,SupervisedActorV1{std::move(receipt),nullptr});
         try {
             supervisor_worker_v1_=std::thread([this,interval,duration,margin]{
