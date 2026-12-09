@@ -411,4 +411,31 @@ fn main() {
     }
     assert!(denied_removal>0&&denied_restart>0);
     println!("PASS bounded supervisor membership: {} states, {} transitions; {} denied removals, {} duplicate-start witnesses",seen.len(),edges,denied_removal,denied_restart);
+    // Peer maintenance abstraction: one outstanding tick owns its receipt.
+    // Independently enumerate deadlines, fault masks, and that ownership.
+    let mut peer_cases=0u64;let mut missed_peer=0u64;let mut replaced_inflight=0u64;
+    for a in 1..=4u8 { for b in 1..=4u8 { for c in 1..=4u8 {
+        for now in 0..=4u8 { for fault in 0..8u8 { for owner in 0..4usize {
+            let before=[a,b,c];let mut after=before;let mut new_fault=fault;
+            for i in 0..3 {
+                if i==owner||fault&(1<<i)!=0 {continue;}
+                if before[i]<=now {new_fault|=1<<i;}
+                else if before[i]-now<=2 {after[i]=now+4;}
+            }
+            for i in 0..3 {
+                if i==owner||fault&(1<<i)!=0 {
+                    assert_eq!(before[i],after[i]);assert_eq!(fault&(1<<i),new_fault&(1<<i));
+                    if i==owner && fault&(1<<i)==0 && before[i]>now && before[i]-now<=2 {replaced_inflight+=1;}
+                } else if before[i]<=now {
+                    assert_ne!(new_fault&(1<<i),0);assert_eq!(before[i],after[i]);
+                } else if before[i]-now<=2 {
+                    assert!(after[i]>before[i]);
+                    if owner<3 {missed_peer+=1;}
+                } else {assert_eq!(before[i],after[i]);}
+            }
+            assert_eq!(fault&new_fault,fault);peer_cases+=1;
+        }}}
+    }}}
+    assert!(missed_peer>0&&replaced_inflight>0);
+    println!("PASS bounded outstanding-tick peer maintenance: {} cases; {} blocked-peer witnesses, {} in-flight replacement witnesses",peer_cases,missed_peer,replaced_inflight);
 }
