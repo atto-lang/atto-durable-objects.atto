@@ -283,4 +283,35 @@ fn main() {
     }}
     assert!(lost_receipt_witnesses>0 && expired_renewal_witnesses>0);
     println!("PASS bounded supervisor tick: {} cases; lost-receipt witnesses {}, expired-renewal witnesses {}",ticks,lost_receipt_witnesses,expired_renewal_witnesses);
+    // Lifecycle abstraction for one explicitly registered supervisor.
+    // In-flight tick completion is permitted during shutdown; no new
+    // tick may start after stop or an unresolved outcome.
+    #[derive(Clone,Copy,Debug,Eq,PartialEq,Hash)]
+    struct Poll { registered:bool, running:bool, stopped:bool, fault:bool }
+    let init=Poll{registered:false,running:false,stopped:false,fault:false};
+    let mut seen=HashSet::from([init]);let mut todo=VecDeque::from([init]);
+    let mut edges=0u64;let mut witnesses=[0u64;3];
+    while let Some(s)=todo.pop_front() {
+        for action in 0..5 {
+            let mut n=s;
+            match action {
+                0 if !s.registered&&!s.stopped => n.registered=true,
+                1 if s.registered&&!s.running&&!s.stopped&&!s.fault => n.running=true,
+                2 if s.running => n.running=false,
+                3 if s.running => {n.running=false;n.fault=true;},
+                4 => n.stopped=true,
+                _ => {}
+            }
+            if action==1 && !s.running && n.running {
+                assert!(s.registered&&!s.stopped&&!s.fault);
+            }
+            assert!(!s.fault||n.fault);assert!(!s.stopped||n.stopped);
+            if action==1 && s.registered && !s.running && s.fault && !s.stopped {witnesses[0]+=1;}
+            if action==1 && s.registered && !s.running && s.stopped && !s.fault {witnesses[1]+=1;}
+            if action==1 && s.running && !s.stopped && !s.fault {witnesses[2]+=1;}
+            edges+=1;if seen.insert(n){todo.push_back(n);}
+        }
+    }
+    assert!(witnesses.iter().all(|n|*n>0));
+    println!("PASS bounded supervisor lifecycle: {} states, {} transitions; 3 weakened guard witnesses {:?}",seen.len(),edges,witnesses);
 }
