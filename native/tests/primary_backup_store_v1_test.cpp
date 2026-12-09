@@ -16,7 +16,13 @@ int main(){
  close(fds[1]);long long values[2]={};assert(read(fds[0],values,sizeof(values))==sizeof(values));close(fds[0]);child_exit(child,0);
  PrimaryBackupTokenV1 old{key,"process-A",values[0],values[1]};
  {PrimaryBackupStoreV1 b(db);bool busy=false;try{(void)b.claim(key,"process-B",1002,5000);}catch(const PrimaryBackupLeaseBusyV1&){busy=true;}assert(busy);
+ // Reusing a primary's owner label must not mint another live token.
+ bool same_owner_busy=false;try{(void)b.claim(key,"process-A",1002,5000);}catch(const PrimaryBackupLeaseBusyV1&){same_owner_busy=true;}assert(same_owner_busy);
+ bool shorten=false;try{(void)b.renew(old,1002,1);}catch(const std::invalid_argument&){shorten=true;}assert(shorten);
  auto renewed=b.renew(old,1002,5000);assert(renewed.lease_until_ms==6002&&renewed.epoch==old.epoch);
+ bool obsolete_renew=false;try{(void)b.renew(old,1003,5000);}catch(const PrimaryBackupStaleV1&){obsolete_renew=true;}assert(obsolete_renew);
+ bool obsolete_commit=false;try{(void)b.commit(old,1003,1,"obsolete","amount=1","payment.v1","11","obsolete","bad");}catch(const PrimaryBackupStaleV1&){obsolete_commit=true;}assert(obsolete_commit);
+ auto current=b.snapshot(key);assert(current.revision==1&&current.state=="10"&&current.lease_until_ms==6002);
  bool still_busy=false;try{(void)b.claim(key,"process-B",6001,5000);}catch(const PrimaryBackupLeaseBusyV1&){still_busy=true;}assert(still_busy);
  bool expired_renew=false;try{(void)b.renew(renewed,6002,5000);}catch(const PrimaryBackupStaleV1&){expired_renew=true;}assert(expired_renew);
  auto t=b.claim(key,"process-B",6002,5000);assert(t.epoch==old.epoch+1);
