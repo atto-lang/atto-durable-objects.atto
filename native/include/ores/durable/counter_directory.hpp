@@ -1,5 +1,6 @@
 #pragma once
 #include "ores/durable/counter_turn.hpp"
+#include "ores/durable/controller_lock_v1.hpp"
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
@@ -57,37 +58,7 @@ private:
         std::int64_t epoch=0; // only its executing turn can install an epoch
         Clock::time_point idle_since=Clock::now();
     };
-    // Lock lifetime spans all workers and the SQLite store. Never unlink the
-    // lock file: unlink/recreate can give two controllers different inodes.
-    // Trusted local directory only; not safe against hostile path replacement.
-    class ControllerLock {
-        std::string db_;
-        int fd_=-1;
-    public:
-        explicit ControllerLock(const std::string& db) {
-            if(db.empty() || db.find('\0')!=std::string::npos)
-                throw std::invalid_argument("invalid controller database path");
-            db_=std::filesystem::weakly_canonical(std::filesystem::absolute(db)).string();
-            struct stat st{};
-            if(::stat(db_.c_str(),&st)==0 && (!S_ISREG(st.st_mode) || st.st_nlink!=1))
-                throw std::logic_error("database must be a regular unaliased file");
-            const auto lock=db_+".controller.lock";
-            fd_=::open(lock.c_str(),O_RDWR|O_CREAT|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK,0600);
-            if(fd_<0) throw std::runtime_error("controller lock open failed");
-            if(::fstat(fd_,&st)!=0 || !S_ISREG(st.st_mode) || st.st_nlink!=1 ||
-               st.st_uid!=::geteuid() || (st.st_mode & 0077)!=0 ||
-               ::flock(fd_,LOCK_EX|LOCK_NB)!=0) {
-                ::close(fd_);fd_=-1;
-                throw std::logic_error("controller lock denied");
-            }
-        }
-        ControllerLock(const ControllerLock&)=delete;
-        ControllerLock& operator=(const ControllerLock&)=delete;
-        ~ControllerLock(){if(fd_>=0)::close(fd_);}
-        const std::string& path() const noexcept {return db_;}
-        int fd() const noexcept {return fd_;}
-    };
-    ControllerLock owner_;
+    ControllerLockV1 owner_;
     SqliteActorSync store_;
     const KeyedGuest guest_;
     const std::string deployment_manifest_;
