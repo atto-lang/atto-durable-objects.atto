@@ -709,7 +709,7 @@ public:
            interval.count()<=0||interval.count()>1000||interval.count()>=margin)
             throw std::invalid_argument("invalid supervisor interval or renewal policy");
         std::lock_guard<std::mutex> lock(supervisor_mu_v1_);
-        if(!supervised_v1_.empty()||supervisor_stop_v1_)
+        if(supervisor_worker_v1_.joinable()||!supervised_v1_.empty()||supervisor_stop_v1_)
             throw std::logic_error("guarded supervisor already registered or stopped");
         const auto id=identity(receipt.key);
         (void)store_.pending_leased_mail_v1(SyncLeaseUseV1{receipt,unix_ms()});
@@ -733,6 +733,25 @@ public:
         // Check the exact current lease before accepting a registry slot.
         (void)store_.pending_leased_mail_v1(SyncLeaseUseV1{receipt,unix_ms()});
         supervised_v1_.emplace(id,SupervisedActorV1{std::move(receipt),nullptr});
+    }
+    // Stop polling a healthy actor and hand its exact current receipt back
+    // to the trusted caller. The poller and supervised ingress hold the
+    // same mutex through accepted work, so this is a quiescent registry
+    // transition. It is not lease release, process retirement or deletion.
+    SyncLeaseV1 unregister_guarded_supervision_v1(const SyncKey& key) {
+        if(!guarded_mode_v1_)throw std::logic_error("guarded directory disabled");
+        validate(key);
+        std::lock_guard<std::mutex> lock(supervisor_mu_v1_);
+        auto it=supervised_v1_.find(identity(key));
+        if(supervisor_stop_v1_||it==supervised_v1_.end())
+            throw std::logic_error("actor not supervised");
+        if(it->second.fault)
+            throw std::logic_error("faulted actor requires retirement reconciliation");
+        validate(it->second.receipt.key);
+        (void)store_.pending_leased_mail_v1(SyncLeaseUseV1{it->second.receipt,unix_ms()});
+        auto receipt=it->second.receipt;
+        supervised_v1_.erase(it);
+        return receipt;
     }
 private:
     SyncAdmission supervised_admit_locked_v1(SupervisedActorV1& actor,std::string request,
