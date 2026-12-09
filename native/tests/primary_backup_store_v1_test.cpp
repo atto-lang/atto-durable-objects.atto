@@ -163,5 +163,46 @@ int main(){
   auto r=a.commit(sk,successor.epoch,1,"op2","inc","v1","2","two",false,nullptr,0,nullptr,nullptr,nullptr,&use);
   assert(r.revision==2&&a.snapshot(sk).bytes=="2");
  }
+ // The ordinary leased mailbox uses the same transaction as state and receipt.
+ const std::string mail_db=std::string(dir)+"/leased-mail.sqlite";
+ const SyncKey mk{"tenant","ns","Counter","leased-mail"};
+ {SqliteActorSync a(mail_db),b(mail_db);
+  auto first=a.claim_leased_v1(mk,"primary",1,10);
+  SyncLeaseUseV1 use{first,2};
+  auto admission=a.admit_mail(mk,first.epoch,"mail1","inc","v1","",&use);
+  assert(admission.sequence>0);
+  assert(a.pending_mail().empty()&&a.fair_pending_mail(64,2).empty());
+  auto pending=a.pending_leased_mail_v1(use);assert(pending&&pending->operation_id=="mail1");
+  denied([&]{(void)b.begin_mail(*pending,first.epoch,2);});
+  denied([&]{(void)b.commit(mk,first.epoch,0,"mail1","inc","v1","1","one",false,nullptr,2,&*pending,nullptr,nullptr,&use);});
+  auto started=a.begin_mail(*pending,first.epoch,2,&use);
+  assert(started.attempt_epoch==first.epoch);
+  auto fresh=b.renew_leased_v1(first,3,10);use.now=4;
+  denied([&]{(void)a.fail_mail(started,first.epoch,4,&use);});
+  denied([&]{(void)a.commit(mk,first.epoch,0,"mail1","inc","v1","1","one",false,nullptr,4,&started,nullptr,nullptr,&use);});
+  SyncLeaseUseV1 current{fresh,4};
+  assert(a.mail_pending(started,fresh.epoch,&current));
+  auto result=b.commit(mk,fresh.epoch,0,"mail1","inc","v1","1","one",false,nullptr,4,&started,nullptr,nullptr,&current);
+  assert(result.revision==1&&!result.duplicate);
+  assert(!b.pending_leased_mail_v1(current));
+  auto receipt=b.lookup_receipt(mk,fresh.epoch,"mail1","inc","v1",nullptr,nullptr,&current);
+  assert(receipt&&receipt->reply=="one");
+  auto second=b.admit_mail(mk,fresh.epoch,"mail2","inc","v1","",&current);assert(second.sequence>0);
+  auto next=b.pending_leased_mail_v1(current);assert(next&&next->operation_id=="mail2");
+  auto inflight=b.begin_mail(*next,fresh.epoch,4,&current);
+  SyncLeaseUseV1 expired{fresh,13};
+  denied([&]{(void)b.fail_mail(inflight,fresh.epoch,13,&expired);});
+ }
+ {SqliteActorSync a(mail_db);
+  auto successor=a.claim_leased_v1(mk,"backup",13,10);
+  SyncLeaseUseV1 use{successor,14};
+  auto surviving=a.pending_leased_mail_v1(use);assert(surviving&&surviving->attempt_epoch==1);
+  // Expiry alone is not physical retirement. Do not implicitly clear the old marker.
+  denied([&]{(void)a.fail_mail(*surviving,successor.epoch,14,&use);});
+  denied([&]{(void)a.commit(mk,successor.epoch,1,"mail2","inc","v1","2","two",false,nullptr,14,&*surviving,nullptr,nullptr,&use);});
+  assert(a.snapshot(mk).revision==1&&a.snapshot(mk).bytes=="1");
+  auto receipt=a.lookup_receipt(mk,successor.epoch,"mail1","inc","v1",nullptr,nullptr,&use);
+  assert(receipt&&receipt->reply=="one");
+ }
  std::filesystem::remove_all(dir);
 }
