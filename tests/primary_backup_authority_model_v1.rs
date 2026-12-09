@@ -351,4 +351,30 @@ fn main() {
     }
     assert!(isolated>0);
     println!("PASS bounded multi-actor supervision: {} states, {} transitions; {} healthy-after-peer-fault witnesses",seen.len(),edges,isolated);
+    // Abstract pre-dispatch maintenance: every eligible due receipt must
+    // be extended before any one selected guest can consume time.
+    let mut sweeps=0u64;
+    let mut cursor_only_witnesses=0u64;
+    for a in 1..=4u8 { for b in 1..=4u8 { for c in 1..=4u8 {
+        for now in 0..=4u8 { for faults in 0..8u8 { for selected in 0..3usize {
+            let before=[a,b,c];let mut after=before;let mut next_faults=faults;
+            for i in 0..3 {
+                if faults&(1<<i)!=0 {continue;}
+                if before[i]<=now {next_faults|=1<<i;}
+                else if before[i]-now<=2 {after[i]=now+4;}
+            }
+            for i in 0..3 {
+                if faults&(1<<i)!=0 {assert_eq!(after[i],before[i]);}
+                else if before[i]<=now {
+                    assert_ne!(next_faults&(1<<i),0);assert_eq!(after[i],before[i]);
+                } else if before[i]-now<=2 {
+                    assert!(after[i]>before[i]);assert_eq!(next_faults&(1<<i),0);
+                    if i!=selected {cursor_only_witnesses+=1;}
+                } else {assert_eq!(after[i],before[i]);}
+            }
+            assert_eq!(next_faults&faults,faults);sweeps+=1;
+        }}}
+    }}}
+    assert!(cursor_only_witnesses>0);
+    println!("PASS bounded pre-dispatch maintenance: {} cases; {} cursor-only missed-renewal witnesses",sweeps,cursor_only_witnesses);
 }
