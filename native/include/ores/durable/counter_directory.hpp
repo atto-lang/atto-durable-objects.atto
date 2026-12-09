@@ -125,42 +125,69 @@ private:
     std::optional<Key> supervisor_cursor_v1_;
     bool supervisor_stop_v1_=false;
     std::thread supervisor_worker_v1_;
+    bool supervisor_tick_pending_v1_=false;
     void supervisor_loop_v1(std::chrono::milliseconds interval,std::int64_t duration,std::int64_t margin) {
         std::unique_lock<std::mutex> lock(supervisor_mu_v1_);
-        while(!supervisor_stop_v1_) {
-            // Maintain every due receipt before selecting a guest. The
-            // registry is bounded, and no guest tick is outstanding here.
-            // Do not resurrect an expired/faulted actor or change its attempt.
-            for(auto& entry:supervised_v1_) {
-                auto& actor=entry.second;
-                if(actor.fault)continue;
+        std::optional<Key> inflight;
+        std::future<CounterTurn::GuardedTickV1> pending;
+        while(!supervisor_stop_v1_ || inflight) {
+            bool collected=false;
+            if(inflight && pending.wait_for(std::chrono::milliseconds(0))==std::future_status::ready) {
+                auto& actor=supervised_v1_.at(*inflight);
                 try {
-                    validate(actor.receipt.key);
-                    const auto now=unix_ms();
-                    if(now<0 || actor.receipt.deadline<=now ||
-                       actor.receipt.deadline-now<=margin) {
-                        auto renewed=CounterTurn::maintain_guarded_lease_v1(store_,
-                            actor.receipt,duration,margin,[]{return unix_ms();});
-                        actor.receipt=std::move(renewed.lease);
-                    }
+                    auto result=pending.get();
+                    actor.receipt=std::move(result.lease);
+                    if(result.unresolved)actor.fault=result.unresolved;
+                    else if(!result.step)throw std::logic_error("supervisor tick returned no outcome");
                 } catch(...) {actor.fault=std::current_exception();}
+                inflight.reset();supervisor_tick_pending_v1_=false;collected=true;
+                supervisor_wake_v1_.notify_all();
             }
-            auto it=supervisor_cursor_v1_?supervised_v1_.upper_bound(*supervisor_cursor_v1_):supervised_v1_.begin();
-            if(it==supervised_v1_.end())it=supervised_v1_.begin();
-            if(it!=supervised_v1_.end()) {
-                supervisor_cursor_v1_=it->first;
-                auto& actor=it->second;
-                if(!actor.fault) {
+            if(!supervisor_stop_v1_) {
+                // Never replace the receipt owned by an outstanding tick.
+                // Other slots can be maintained while its guest executes.
+                for(auto& entry:supervised_v1_) {
+                    if(inflight && entry.first==*inflight)continue;
+                    auto& actor=entry.second;
+                    if(actor.fault)continue;
                     try {
-                        auto result=tick_guarded_v1(actor.receipt,duration,margin).get();
-                        actor.receipt=std::move(result.lease);
-                        if(result.unresolved)actor.fault=result.unresolved;
-                        else if(!result.step)throw std::logic_error("supervisor tick returned no outcome");
+                        validate(actor.receipt.key);
+                        const auto now=unix_ms();
+                        if(now<0 || actor.receipt.deadline<=now ||
+                           actor.receipt.deadline-now<=margin) {
+                            auto renewed=CounterTurn::maintain_guarded_lease_v1(store_,
+                                actor.receipt,duration,margin,[]{return unix_ms();});
+                            actor.receipt=std::move(renewed.lease);
+                        }
                     } catch(...) {actor.fault=std::current_exception();}
                 }
+                // Leave a quiescent interval after collecting a result for
+                // waiting ingress and registry operations.
+                if(!inflight && !collected) {
+                    auto it=supervisor_cursor_v1_?supervised_v1_.upper_bound(*supervisor_cursor_v1_):supervised_v1_.begin();
+                    if(it==supervised_v1_.end())it=supervised_v1_.begin();
+                    if(it!=supervised_v1_.end()) {
+                        supervisor_cursor_v1_=it->first;
+                        auto& actor=it->second;
+                        if(!actor.fault) {
+                            try {
+                                inflight=it->first;
+                                pending=tick_guarded_v1(actor.receipt,duration,margin);
+                                supervisor_tick_pending_v1_=true;
+                            } catch(...) {
+                                inflight.reset();actor.fault=std::current_exception();
+                            }
+                        }
+                    }
+                }
             }
-            supervisor_wake_v1_.wait_for(lock,interval,[this]{return supervisor_stop_v1_;});
+            if(supervisor_stop_v1_&&!inflight)break;
+            supervisor_wake_v1_.wait_for(lock,interval);
         }
+    }
+    void wait_supervisor_quiescent_v1(std::unique_lock<std::mutex>& lock) {
+        supervisor_wake_v1_.wait(lock,[this]{return supervisor_stop_v1_||!supervisor_tick_pending_v1_;});
+        if(supervisor_stop_v1_)throw std::logic_error("guarded supervisor stopped");
     }
     static std::int64_t unix_ms() {
         return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -724,7 +751,8 @@ public:
         if(!guarded_mode_v1_)throw std::logic_error("guarded directory disabled");
         validate(receipt.key);
         const auto id=identity(receipt.key);
-        std::lock_guard<std::mutex> lock(supervisor_mu_v1_);
+        std::unique_lock<std::mutex> lock(supervisor_mu_v1_);
+        wait_supervisor_quiescent_v1(lock);
         if(!supervisor_worker_v1_.joinable()||supervisor_stop_v1_)
             throw std::logic_error("guarded supervisor unavailable");
         if(supervised_v1_.count(id))throw std::logic_error("actor already supervised");
@@ -741,7 +769,8 @@ public:
     SyncLeaseV1 unregister_guarded_supervision_v1(const SyncKey& key) {
         if(!guarded_mode_v1_)throw std::logic_error("guarded directory disabled");
         validate(key);
-        std::lock_guard<std::mutex> lock(supervisor_mu_v1_);
+        std::unique_lock<std::mutex> lock(supervisor_mu_v1_);
+        wait_supervisor_quiescent_v1(lock);
         auto it=supervised_v1_.find(identity(key));
         if(supervisor_stop_v1_||it==supervised_v1_.end())
             throw std::logic_error("actor not supervised");
@@ -762,14 +791,16 @@ private:
 public:
     SyncAdmission supervised_admit_v1(const SyncKey& key,std::string request,std::int64_t op,std::int64_t delta) {
         validate(key);
-        std::lock_guard<std::mutex> lock(supervisor_mu_v1_);
+        std::unique_lock<std::mutex> lock(supervisor_mu_v1_);
+        wait_supervisor_quiescent_v1(lock);
         auto it=supervised_v1_.find(identity(key));
         if(it==supervised_v1_.end())throw std::logic_error("actor not supervised");
         return supervised_admit_locked_v1(it->second,std::move(request),op,delta);
     }
     // Legacy one-actor convenience API is deliberately ambiguous with >1.
     SyncAdmission supervised_admit_v1(std::string request,std::int64_t op,std::int64_t delta) {
-        std::lock_guard<std::mutex> lock(supervisor_mu_v1_);
+        std::unique_lock<std::mutex> lock(supervisor_mu_v1_);
+        wait_supervisor_quiescent_v1(lock);
         if(supervised_v1_.size()!=1)throw std::logic_error("single supervised actor required");
         return supervised_admit_locked_v1(supervised_v1_.begin()->second,std::move(request),op,delta);
     }
