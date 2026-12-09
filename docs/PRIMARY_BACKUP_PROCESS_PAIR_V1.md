@@ -51,3 +51,22 @@ The focused test primary_backup_store_v1_test forks a real child process. Proces
 An active claim is denied even when the claimant repeats the existing owner label. Only `renew` with the current owner, epoch and exact persisted lease deadline can extend an active lease. Renewal must not shorten the deadline. A successful renewal replaces the deadline in the receipt; prior receipts with the old deadline cannot renew or publish. The current receipt must be handed to the actor executor at a safe turn boundary. A label is not authentication: all claims and tokens are still trusted host inputs; production integration must use authenticated, per-process-incarnation authority. The diagnostic snapshot is not an authorization grant.
 
 The primary/backup store remains a separate host reference, not the authoritative `SqliteActorSync` adapter. Do not route a guest turn through both stores or treat a successful claim here as permission to write through the other store. The next integration must enforce the same owner/epoch/deadline in the existing store's transaction itself, including acknowledgements and outbox settlement. See PR #16 for distinct distributed-authority work, #18 for journal semantics, #19 for receipt-freeze recovery and #11 for typed workflow effects.
+
+## Integration acceptance inventory (single authority)
+
+The current actor_sync.hpp has distinct ownership-sensitive operations. An integrated leased profile must reject legacy epoch-only calls for leased actors; a check in an outer adapter or a separate database cannot replace the check inside the same authoritative transaction. Legacy profiles must remain explicit and must not be silently promoted or downgraded. Older binaries unable to enforce a leased profile must not open the managed store for writes.
+
+| Path | Required integration gate |
+|---|---|
+| activate, activate_next | Atomic lease acquisition and epoch allocation; no legacy activation bypass |
+| commit, lookup_receipt | Current lease identity, deadline and durable clock; receipt replay must not authorize a stale caller |
+| set_alarm, set_principal_alarm, deny_principal_alarm, begin_alarm, fail_alarm | Current authority and existing alarm generation and principal-policy checks |
+| alarm_generation, alarm_pending | Explicit diagnostic vs authoritative read semantics |
+| admit_mail, archive_dead_letter, redrive_dead_letter | Preserve admission authorization and capacity; current lease wherever owner authority is required |
+| mail_pending, begin_mail, fail_mail, deny_mail | Exact authority and attempt identity; stale completions must not consume the current FIFO head |
+| compact | Same fence within pruning transaction; retain existing watermark checks |
+| snapshot, changes_after, projection APIs | Diagnostic or separately authorized replica reads; never issue ownership from a snapshot |
+
+The forked process test now releases two contenders against the same expired lease at the same logical time. Exactly one commits, then is killed with SIGKILL before reporting success; the other must observe a busy lease. After expiry, a successor must recover the original receipt without applying the command twice. Both contenders use independent SQLite connections and the same owner label. The clock is a deterministic trusted test clock, not a measurement of failover latency.
+
+Do not claim integrated runtime support until the inventory is covered, old binaries are excluded, and actual scheduler/guest execution exercises the combined authority. No multi-host claim follows from this reference.
