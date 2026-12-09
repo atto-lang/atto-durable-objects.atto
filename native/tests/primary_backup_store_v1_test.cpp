@@ -1,6 +1,7 @@
 #include "ores/durable/primary_backup_store_v1.hpp"
 #include "ores/durable/actor_sync.hpp"
 #include "ores/durable/controller_lock_v1.hpp"
+#include "ores/durable/counter_turn.hpp"
 #include <cassert>
 #include <csignal>
 #include <cerrno>
@@ -320,6 +321,41 @@ int main(){
   assert(!a.pending_leased_mail_v1(use));
   auto receipt=a.lookup_receipt(managed,t.epoch,"guarded-work","inc","v1",nullptr,nullptr,&use);
   assert(receipt&&receipt->reply=="one");
+ }
+ // Exercise the actual guarded counter turn seam, including expiration
+ // between guest dispatch and publication. No stale result is committed.
+ const auto turn_db=std::string(dir)+"/guarded-turn.sqlite";
+ const SyncKey tk{"tenant","ns","Counter","turn"};
+ {
+  SqliteActorSync s(turn_db,{},true);
+  auto t=s.claim_leased_v1(tk,"A",1,10);
+  SyncLeaseUseV1 use{t,2};
+  assert(s.admit_mail(tk,t.epoch,"first","1:2",CounterTurn::schema,"",&use).sequence>0);
+  auto mail=s.pending_leased_mail_v1(use);assert(mail);
+  std::int64_t now=2;int entries=0;
+  auto clock=[&]{return now;};
+  auto guest=[&](auto n,auto op,auto d){++entries;assert(op==1);return n+d;};
+  auto r=CounterTurn::run_guarded_mail_v1(s,*mail,t,guest,clock);
+  assert(r&&r->revision==1&&r->reply=="2"&&entries==1);
+  auto replay=CounterTurn::run_guarded_mail_v1(s,*mail,t,guest,clock);
+  assert(replay&&replay->duplicate&&entries==1);
+  assert(s.admit_mail(tk,t.epoch,"second","1:3",CounterTurn::schema,"",&use).sequence>0);
+  auto next=s.pending_leased_mail_v1(use);assert(next);
+  denied([&]{(void)CounterTurn::run_guarded_mail_v1(s,*next,t,
+   [&](auto n,auto op,auto d){++entries;assert(op==1);now=11;return n+d;},clock);});
+  assert(entries==2&&s.snapshot(tk).revision==1&&s.snapshot(tk).bytes=="2");
+ }
+ {
+  SqliteActorSync s(turn_db,{},true);
+  auto t=s.claim_leased_v1(tk,"B",11,1000);
+  SyncLeaseUseV1 use{t,12};auto pending=s.pending_leased_mail_v1(use);
+  assert(pending&&pending->attempt_epoch==1);
+  assert(!s.recover_retired_mail_v1(*pending,use));
+  use.now=112;auto retry=s.pending_leased_mail_v1(use);
+  assert(retry&&retry->failures==1&&retry->attempt_epoch==0);
+  auto r=CounterTurn::run_guarded_mail_v1(s,*retry,t,
+    [](auto n,auto op,auto d){assert(op==1);return n+d;},[&]{return use.now;});
+  assert(r&&r->revision==2&&r->reply=="5"&&s.snapshot(tk).bytes=="5");
  }
  std::filesystem::remove_all(dir);
 }
