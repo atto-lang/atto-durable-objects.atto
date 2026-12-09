@@ -45,3 +45,9 @@ The focused test primary_backup_store_v1_test forks a real child process. Proces
 3. For multi-host operation, replace shared-file SQLite ownership with a reviewed consensus-backed authority and replicated storage protocol; do not merely put SQLite on a network filesystem.
 4. Execute crash-at-every-boundary, lease-expiry race, clock-jump, storage-full and process-kill tests under exact-head CI, GCC/Clang sanitizers and ThreadSanitizer.
 5. Add backend guest fixtures and separately qualify Java, Rust, LLVM, Forge, .NET, Wasm, JS and Cranelift capability status.
+
+## Exact lease receipt (renewal and publication)
+
+An active claim is denied even when the claimant repeats the existing owner label. Only `renew` with the current owner, epoch and exact persisted lease deadline can extend an active lease. Renewal must not shorten the deadline. A successful renewal replaces the deadline in the receipt; prior receipts with the old deadline cannot renew or publish. The current receipt must be handed to the actor executor at a safe turn boundary. A label is not authentication: all claims and tokens are still trusted host inputs; production integration must use authenticated, per-process-incarnation authority. The diagnostic snapshot is not an authorization grant.
+
+The primary/backup store remains a separate host reference, not the authoritative `SqliteActorSync` adapter. Do not route a guest turn through both stores or treat a successful claim here as permission to write through the other store. The next integration must enforce the same owner/epoch/deadline in the existing store's transaction itself, including acknowledgements and outbox settlement. See PR #16 for distinct distributed-authority work, #18 for journal semantics, #19 for receipt-freeze recovery and #11 for typed workflow effects.
