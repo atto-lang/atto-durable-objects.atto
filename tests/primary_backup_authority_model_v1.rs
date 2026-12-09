@@ -69,4 +69,36 @@ fn main() {
     assert!(old.owner != c.current.unwrap().owner);
     assert!(!step(b,Action::LegacyPublish,1).1); // legacy bypass mutant would accept
     println!("PASS bounded managed-actor authority: {} states, {} edges; 3 negative witnesses",seen.len(),edges);
+    // Independently enumerate the proposed ordinary mailbox publication guard.
+    // A persisted attempt is not an ownership grant, and no previous-epoch
+    // attempt is eligible for implicit recovery. This is a predicate model,
+    // not a proof of physical worker termination or the SQLite implementation.
+    let mut mail_cases = 0u64;
+    let mut witnesses = [0u64; 4];
+    for epoch in 1..=3u8 { for owner in 1..=2u8 { for deadline in 1..=6u8 {
+        let stored = Receipt { owner, epoch, deadline };
+        for now in 0..=6u8 { for supplied_owner in 1..=2u8 {
+            for supplied_epoch in 1..=3u8 { for supplied_deadline in 1..=6u8 {
+                let supplied = Receipt { owner: supplied_owner, epoch: supplied_epoch, deadline: supplied_deadline };
+                for attempt in 0..=3u8 { for fifo in [false,true] {
+                    let exact = stored == supplied && now < deadline;
+                    let admitted = exact && attempt == epoch && fifo;
+                    let mutants = [
+                        supplied.epoch == epoch && now < deadline && attempt == epoch && fifo,
+                        stored == supplied && attempt == epoch && fifo,
+                        exact && attempt != 0 && fifo,
+                        exact && attempt == epoch,
+                    ];
+                    if admitted {
+                        assert_eq!(supplied,stored); assert!(now < deadline);
+                        assert_eq!(attempt,epoch); assert!(fifo);
+                    }
+                    for (i,m) in mutants.iter().enumerate() { if *m && !admitted { witnesses[i]+=1; } }
+                    mail_cases+=1;
+                }}
+            }}
+        }}
+    }}}
+    assert!(witnesses.iter().all(|n| *n>0));
+    println!("PASS bounded mailbox publication: {} cases; 4 weakened guards distinguished; witnesses {:?}",mail_cases,witnesses);
 }
