@@ -377,4 +377,38 @@ fn main() {
     }}}
     assert!(cursor_only_witnesses>0);
     println!("PASS bounded pre-dispatch maintenance: {} cases; {} cursor-only missed-renewal witnesses",sweeps,cursor_only_witnesses);
+    // Registry membership and durable attempt state are distinct. Removal
+    // transfers a healthy receipt, not a physical retirement proof.
+    #[derive(Clone,Copy,Debug,Eq,PartialEq,Hash)]
+    struct Registry { registered:bool, fault:bool, attempt:bool, service:bool, running:bool }
+    let init=Registry{registered:false,fault:false,attempt:false,service:false,running:false};
+    let mut seen=HashSet::from([init]);let mut todo=VecDeque::from([init]);
+    let mut edges=0u64;let mut denied_removal=0u64;let mut denied_restart=0u64;
+    while let Some(s)=todo.pop_front() {
+        for action in 0..6 {
+            let mut n=s;
+            match action {
+                0 if !s.service => {n.service=true;n.registered=true;},
+                1 if s.service && !s.registered => n.registered=true,
+                2 if s.registered && !s.fault && !s.running => n.registered=false,
+                3 if s.registered && !s.fault && !s.running => {n.running=true;n.attempt=true;},
+                4 if s.running => {n.running=false;n.attempt=false;},
+                5 if s.running => {n.running=false;n.fault=true;},
+                _=>{}
+            }
+            assert!(!s.service||n.service);
+            assert!(!n.running||n.registered);
+            assert!(!s.fault||n.fault);
+            if action==2 {
+                assert_eq!(s.attempt,n.attempt);
+                if s.registered&&(s.running||s.fault) {
+                    assert_eq!(n,s);denied_removal+=1;
+                }
+            }
+            if action==0&&s.service&&!s.registered {assert_eq!(n,s);denied_restart+=1;}
+            edges+=1;if seen.insert(n){todo.push_back(n);}
+        }
+    }
+    assert!(denied_removal>0&&denied_restart>0);
+    println!("PASS bounded supervisor membership: {} states, {} transitions; {} denied removals, {} duplicate-start witnesses",seen.len(),edges,denied_removal,denied_restart);
 }
