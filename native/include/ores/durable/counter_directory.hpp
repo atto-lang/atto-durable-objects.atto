@@ -13,6 +13,7 @@
 #include <unistd.h>
 #include <future>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <thread>
@@ -58,7 +59,13 @@ private:
         std::int64_t epoch=0; // only its executing turn can install an epoch
         Clock::time_point idle_since=Clock::now();
     };
-    ControllerLockV1 owner_;
+    static SyncLimits directory_limits_v1(std::size_t active_limit,bool guarded) {
+        SyncLimits limits;
+        if(guarded)limits.actor_keys_per_database=std::min(active_limit,limits.actor_keys_per_database);
+        return limits;
+    }
+    const bool guarded_mode_v1_;
+    std::unique_ptr<ControllerLockV1> owner_;
     SqliteActorSync store_;
     const KeyedGuest guest_;
     const std::string deployment_manifest_;
@@ -79,7 +86,7 @@ private:
     auto guarded_guest(const SyncKey& k,bool precharged=false) {
         return [this,&k,precharged](std::int64_t n,std::int64_t op,std::int64_t d){
             if(rate_enabled_ && !precharged) store_.reserve_guest_start(k.tenant,unix_ms());
-            GuestGuard guard(owner_.fd(),deployment_manifest_);
+            GuestGuard guard(guarded_mode_v1_?store_.leased_controller_guard_fd_v1():owner_->fd(),deployment_manifest_);
             return guest_(k,n,op,d);
         };
     }
@@ -472,6 +479,7 @@ private:
         return result;
     }
     std::int64_t activate(const Key& id,const SyncKey& k) {
+        if(guarded_mode_v1_)throw std::logic_error("legacy activation disabled in guarded directory");
         {
             std::lock_guard<std::mutex> lock(mu_);
             auto& l=lanes_.at(id);
@@ -517,8 +525,10 @@ public:
                      Clock::duration idle_timeout=Clock::duration::zero(),
                      Clock::duration alarm_interval=Clock::duration::zero(),
                      Clock::duration mail_interval=Clock::duration::zero(),
-                     std::string deployment_manifest={},bool principal_mode=false,PrincipalPolicy mail_policy={},bool transactional_policy=false,CounterTenantLimits tenant_limits={})
-        : owner_(db),store_(owner_.path()),guest_(std::move(guest)),
+                     std::string deployment_manifest={},bool principal_mode=false,PrincipalPolicy mail_policy={},bool transactional_policy=false,CounterTenantLimits tenant_limits={},bool guarded_mode_v1=false)
+        : guarded_mode_v1_(guarded_mode_v1),
+          owner_(guarded_mode_v1?nullptr:std::make_unique<ControllerLockV1>(db)),
+          store_(owner_?owner_->path():db,directory_limits_v1(active_limit,guarded_mode_v1),guarded_mode_v1),guest_(std::move(guest)),
           deployment_manifest_(std::move(deployment_manifest)),authorize_(std::move(authorize)),
           principal_mode_(principal_mode),transactional_policy_(transactional_policy),mail_policy_(std::move(mail_policy)),
           capacity_(capacity),active_limit_(active_limit),
@@ -531,6 +541,11 @@ public:
            (principal_mode_ && ((alarm_interval!=Clock::duration::zero() && (!transactional_policy_ || !mail_policy_)) || (mail_interval!=Clock::duration::zero() && !mail_policy_))) ||
            (!principal_mode_ && mail_policy_) || (transactional_policy_ && !principal_mode_))
             throw std::invalid_argument("invalid directory configuration");
+        if(guarded_mode_v1_ && (workers!=1 || deployment_manifest_.empty() ||
+           principal_mode_ || transactional_policy_ || rate_enabled_ ||
+           tenant_limits.guest_rate.starts!=0 || alarm_interval!=Clock::duration::zero() ||
+           mail_interval!=Clock::duration::zero()))
+            throw std::invalid_argument("guarded directory requires single worker, deployment identity and explicit ordinary-mail scheduling");
         // Reject changed or missing deployment before any activation or replay.
         store_.bind_deployment(deployment_manifest_);
         store_.bind_principal_namespace(principal_mode);
@@ -565,6 +580,51 @@ public:
         {std::lock_guard<std::mutex> lock(mu_);closed_=true;}
         wake_.notify_all();
         for(auto& t:workers_) t.join(); // drain accepted work
+    }
+    // Trusted controller-only scheduling API. All guarded operations use the
+    // existing bounded FIFO executor. The caller retains its exact receipt
+    // and explicitly drives renewal and pump; no background poller yet.
+    std::future<SyncLeaseV1> claim_guarded_v1(SyncKey k,std::string owner,std::int64_t duration) {
+        if(!guarded_mode_v1_)throw std::logic_error("guarded directory disabled");
+        validate(k);check(owner);const auto id=identity(k);
+        return submit(id,[this,k=std::move(k),owner=std::move(owner),duration]{
+            validate(k);return store_.claim_leased_v1(k,owner,unix_ms(),duration);
+        });
+    }
+    std::future<SyncLeaseV1> renew_guarded_v1(SyncLeaseV1 receipt,std::int64_t duration) {
+        if(!guarded_mode_v1_)throw std::logic_error("guarded directory disabled");
+        validate(receipt.key);const auto id=identity(receipt.key);
+        return submit(id,[this,receipt=std::move(receipt),duration]{
+            validate(receipt.key);return store_.renew_leased_v1(receipt,unix_ms(),duration);
+        });
+    }
+    std::future<SyncAdmission> admit_guarded_v1(SyncLeaseV1 receipt,std::string request,
+                                                std::int64_t op,std::int64_t delta) {
+        if(!guarded_mode_v1_)throw std::logic_error("guarded directory disabled");
+        validate(receipt.key);check(request);
+        if(request.compare(0,7,"@alarm:")==0||request.compare(0,11,"@principal:")==0||
+           (op!=1&&op!=2)||(op==1&&(delta<=0||delta>CounterTurn::maximum))||(op==2&&delta!=0))
+            throw std::invalid_argument("invalid guarded admission");
+        const auto id=identity(receipt.key);
+        return submit(id,[this,receipt=std::move(receipt),request=std::move(request),op,delta]{
+            validate(receipt.key);const SyncLeaseUseV1 use{receipt,unix_ms()};
+            auto admitted=store_.admit_mail(receipt.key,receipt.epoch,request,
+                    std::to_string(op)+":"+std::to_string(delta),CounterTurn::schema,"",&use);
+            validate(receipt.key);return admitted;
+        });
+    }
+    std::future<CounterTurn::GuardedStepV1> pump_guarded_v1(SyncLeaseV1 receipt) {
+        if(!guarded_mode_v1_)throw std::logic_error("guarded directory disabled");
+        validate(receipt.key);const auto id=identity(receipt.key);
+        return submit(id,[this,receipt=std::move(receipt)]{
+            validate(receipt.key);
+            auto invoke=guarded_guest(receipt.key);
+            auto checked=[&](auto n,auto op,auto d){
+                validate(receipt.key);auto result=invoke(n,op,d);validate(receipt.key);return result;
+            };
+            auto r=CounterTurn::pump_guarded_mail_v1(store_,receipt,checked,[]{return unix_ms();});
+            validate(receipt.key);return r;
+        });
     }
     std::future<Reply> send(SyncKey k,std::string request,std::int64_t op,std::int64_t delta) {
         if(request.compare(0,11,"@principal:")==0)
