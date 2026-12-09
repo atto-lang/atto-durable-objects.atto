@@ -257,5 +257,69 @@ int main(){
   // Guard reacquisition is a cooperative retirement prerequisite, not an
   // authorization to clear a marker created by an unguarded host API.
  }
+ // Guarded actors are a separate fresh-only profile. An attempt can be
+ // recovered only under a subsequent controller lock generation.
+ const std::string managed_db=std::string(dir)+"/guarded-managed.sqlite";
+ const SyncKey managed{"tenant","ns","Counter","managed"}, raw_key{"tenant","ns","Counter","raw"};
+ int child_ready[2],child_release[2];assert(pipe(child_ready)==0);assert(pipe(child_release)==0);
+ pid_t held=-1;
+ {
+  SqliteActorSync raw(managed_db);
+  auto raw_lease=raw.claim_leased_v1(raw_key,"raw",1,1);
+  assert(raw_lease.epoch==1);
+ }
+ {
+  SqliteActorSync a(managed_db,{},true);
+  denied([&]{(void)a.claim_leased_v1(raw_key,"managed",2,10);});
+  auto first=a.claim_leased_v1(managed,"primary",2,10);
+  SyncLeaseUseV1 use{first,3};
+  assert(a.admit_mail(managed,first.epoch,"guarded-work","inc","v1","",&use).sequence>0);
+  auto m=a.pending_leased_mail_v1(use);assert(m);
+  auto started=a.begin_mail(*m,first.epoch,3,&use);
+  {
+   SqliteActorSync raw(managed_db);
+   denied([&]{(void)raw.pending_leased_mail_v1(use);});
+   denied([&]{(void)raw.claim_leased_v1(managed,"raw",4,10);});
+  }
+  auto newer=a.claim_leased_v1(managed,"same-controller",12,10);
+  SyncLeaseUseV1 newer_use{newer,13};
+  denied([&]{(void)a.recover_retired_mail_v1(started,newer_use);});
+  assert(a.snapshot(managed).revision==0);
+  held=fork();assert(held>=0);
+  if(held==0) {
+   close(child_ready[0]);close(child_release[1]);
+   // Child must not use the inherited SQLite handle; only hold the guard.
+   if(fcntl(a.leased_controller_guard_fd_v1(),F_GETFD)<0)_exit(91);
+   if(write(child_ready[1],"r",1)!=1)_exit(92);
+   close(child_ready[1]);char signal=0;ssize_t n;
+   do{n=read(child_release[0],&signal,1);}while(n<0&&errno==EINTR);
+   close(child_release[0]);_exit(n==1?0:93);
+  }
+  close(child_ready[1]);close(child_release[0]);char signal=0;
+  assert(read(child_ready[0],&signal,1)==1&&signal=='r');close(child_ready[0]);
+ }
+ denied([&]{SqliteActorSync blocked(managed_db,{},true);});
+ assert(write(child_release[1],"x",1)==1);close(child_release[1]);child_exit(held,0);
+ {
+  SqliteActorSync a(managed_db,{},true);
+  denied([&]{(void)a.claim_leased_v1(managed,"backup",21,1000);});
+  auto t=a.claim_leased_v1(managed,"backup",22,1000);
+  assert(t.epoch==3);
+  SyncLeaseUseV1 use{t,23};auto m=a.pending_leased_mail_v1(use);
+  assert(m&&m->attempt_epoch==1);
+  auto wrong=*m;wrong.sequence+=1;
+  denied([&]{(void)a.recover_retired_mail_v1(wrong,use);});
+  assert(!a.recover_retired_mail_v1(*m,use));
+  denied([&]{(void)a.recover_retired_mail_v1(*m,use);});
+  assert(a.snapshot(managed).revision==0&&!a.pending_leased_mail_v1(use));
+  use.now=123;auto retry=a.pending_leased_mail_v1(use);
+  assert(retry&&retry->attempt_epoch==0&&retry->failures==1);
+  auto started=a.begin_mail(*retry,t.epoch,use.now,&use);
+  auto result=a.commit(managed,t.epoch,0,"guarded-work","inc","v1","1","one",false,nullptr,use.now,&started,nullptr,nullptr,&use);
+  assert(result.revision==1&&!result.duplicate);
+  assert(!a.pending_leased_mail_v1(use));
+  auto receipt=a.lookup_receipt(managed,t.epoch,"guarded-work","inc","v1",nullptr,nullptr,&use);
+  assert(receipt&&receipt->reply=="one");
+ }
  std::filesystem::remove_all(dir);
 }
