@@ -15,7 +15,7 @@ fn step(mut s: State, a: Action, now: u8) -> (State, bool) {
             s.current = Some(Receipt { owner, epoch: s.epoch, deadline: now + 2 });
             (s, true)
         }
-        Action::Renew(r) if s.current == Some(r) && now < r.deadline && now + 2 > r.deadline => {
+        Action::Renew(r) if s.current == Some(r) && now < r.deadline && now + 2 >= r.deadline => {
             s.current = Some(Receipt { deadline: now + 2, ..r }); (s, true)
         }
         Action::Publish(r) if s.current == Some(r) && now < r.deadline && s.revision < 3 => {
