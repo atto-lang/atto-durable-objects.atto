@@ -620,5 +620,42 @@ int main(){
    std::this_thread::sleep_for(std::chrono::milliseconds(10));
   assert(observer.snapshot(dk).bytes=="2");
  }
+ // A blocked synchronous guest does not prevent maintenance of a peer's
+ // receipt. Never renew the receipt owned by the outstanding tick.
+ const auto peer_db=std::string(dir)+"/guarded-peer-maintenance.sqlite";
+ const SyncKey slow_key{"tenant","ns","Counter","peer-slow"},healthy_key{"tenant","ns","Counter","peer-healthy"};
+ {
+  std::promise<void> entered,release;
+  auto entered_future=entered.get_future();auto release_future=release.get_future();
+  auto wall_ms=[] {return std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::system_clock::now().time_since_epoch()).count();};
+  auto run=CounterDirectory::KeyedGuest([&](const SyncKey& k,auto n,auto op,auto d){
+   assert(op==1);
+   if(k.object_id==slow_key.object_id){entered.set_value();release_future.wait();}
+   else {assert(k.object_id==healthy_key.object_id);}
+   return n+d;
+  });
+  CounterDirectory directory(peer_db,run,allow,16,4,1,{}, {}, {},manifest,false,{},false,{},true);
+  auto healthy=directory.claim_guarded_v1(healthy_key,"healthy",3500).get();
+  auto slow=directory.claim_guarded_v1(slow_key,"slow",60000).get();
+  directory.start_guarded_supervision_v1(healthy,std::chrono::milliseconds(10),60000,1000);
+  directory.register_guarded_supervision_v1(slow);
+  assert(directory.supervised_admit_v1(slow_key,"blocked",1,2).sequence>0);
+  assert(entered_future.wait_for(std::chrono::seconds(5))==std::future_status::ready);
+  // At guest entry the original peer receipt is not yet due.
+  assert(healthy.deadline-wall_ms()>1000);
+  const auto wait_until=std::chrono::system_clock::time_point(std::chrono::milliseconds(healthy.deadline+100));
+  std::this_thread::sleep_until(wait_until);
+  release.set_value();
+  assert(directory.supervised_admit_v1(healthy_key,"peer",1,3).sequence>0);
+  SqliteActorSync observer(peer_db);
+  const auto limit=CounterDirectory::Clock::now()+std::chrono::seconds(5);
+  while(observer.snapshot(healthy_key).revision!=1&&CounterDirectory::Clock::now()<limit)
+   std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  assert(observer.snapshot(slow_key).bytes=="2"&&observer.snapshot(healthy_key).bytes=="3");
+  assert(!directory.guarded_supervisor_fault_v1(slow_key)&&!directory.guarded_supervisor_fault_v1(healthy_key));
+  auto returned=directory.unregister_guarded_supervision_v1(healthy_key);
+  assert(returned.epoch==healthy.epoch&&returned.deadline>healthy.deadline);
+ }
  std::filesystem::remove_all(dir);
 }
