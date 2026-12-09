@@ -128,6 +128,23 @@ private:
     void supervisor_loop_v1(std::chrono::milliseconds interval,std::int64_t duration,std::int64_t margin) {
         std::unique_lock<std::mutex> lock(supervisor_mu_v1_);
         while(!supervisor_stop_v1_) {
+            // Maintain every due receipt before selecting a guest. The
+            // registry is bounded, and no guest tick is outstanding here.
+            // Do not resurrect an expired/faulted actor or change its attempt.
+            for(auto& entry:supervised_v1_) {
+                auto& actor=entry.second;
+                if(actor.fault)continue;
+                try {
+                    validate(actor.receipt.key);
+                    const auto now=unix_ms();
+                    if(now<0 || actor.receipt.deadline<=now ||
+                       actor.receipt.deadline-now<=margin) {
+                        auto renewed=CounterTurn::maintain_guarded_lease_v1(store_,
+                            actor.receipt,duration,margin,[]{return unix_ms();});
+                        actor.receipt=std::move(renewed.lease);
+                    }
+                } catch(...) {actor.fault=std::current_exception();}
+            }
             auto it=supervisor_cursor_v1_?supervised_v1_.upper_bound(*supervisor_cursor_v1_):supervised_v1_.begin();
             if(it==supervised_v1_.end())it=supervised_v1_.begin();
             if(it!=supervised_v1_.end()) {
