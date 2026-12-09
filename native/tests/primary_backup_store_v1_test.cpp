@@ -94,5 +94,29 @@ int main(){
   assert(retry.duplicate&&retry.revision==2&&retry.reply=="two");
   auto final=s.snapshot(race_key);assert(final.revision==2&&final.state=="2");
  }
+ // Capacity is persisted, shared by all handles, and never evicts an old receipt.
+ const std::string quota_db=std::string(dir)+"/quota.sqlite";
+ const PrimaryBackupLimitsV1 limits{2,1,2};
+ const PrimaryBackupKeyV1 k1{"tenant","ns","Actor","one"},k2{"tenant","ns","Actor","two"},k3{"tenant","ns","Actor","three"};
+ {PrimaryBackupStoreV1 s(quota_db,limits);
+  s.register_actor(k1,"v1","0");s.register_actor(k2,"v1","0");
+  bool full=false;try{s.register_actor(k3,"v1","0");}catch(const std::length_error&){full=true;}assert(full);
+  auto t=s.claim(k1,"a",1,1000);
+  assert(s.commit(t,2,0,"op","inc","v1","1","inc","one").revision==1);
+  bool denied=false;try{(void)s.commit(t,3,1,"new","inc","v1","2","inc","two");}catch(const std::length_error&){denied=true;}assert(denied);
+  assert(s.snapshot(k1).revision==1&&s.snapshot(k1).state=="1");
+  auto replay=s.commit(t,4,0,"op","inc","v1","ignored","inc","ignored");assert(replay.duplicate&&replay.reply=="one");
+  auto t2=s.claim(k2,"b",5,1000);assert(s.commit(t2,6,0,"op","inc","v1","1","inc","one").revision==1);
+ }
+ {PrimaryBackupStoreV1 s(quota_db,limits);assert(s.snapshot(k1).revision==1);assert(s.snapshot(k2).revision==1);}
+ bool mismatch=false;try{PrimaryBackupStoreV1 wrong(quota_db,{3,1,2});}catch(const std::logic_error&){mismatch=true;}assert(mismatch);
+ // A global cap also applies when each individual actor has room.
+ const std::string global_db=std::string(dir)+"/global.sqlite";
+ {PrimaryBackupStoreV1 s(global_db,{2,2,1});s.register_actor(k1,"v1","0");s.register_actor(k2,"v1","0");
+  auto t1=s.claim(k1,"a",1,1000),t2=s.claim(k2,"b",1,1000);
+  assert(s.commit(t1,2,0,"op","inc","v1","1","inc","one").revision==1);
+  bool full=false;try{(void)s.commit(t2,3,0,"op","inc","v1","1","inc","one");}catch(const std::length_error&){full=true;}assert(full);
+  assert(s.snapshot(k2).revision==0&&s.snapshot(k2).state=="0");
+ }
  std::filesystem::remove_all(dir);
 }
