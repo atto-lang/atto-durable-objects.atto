@@ -226,4 +226,37 @@ fn main() {
     }
     assert!(blocked>0);
     println!("PASS bounded guarded pump abstraction: {} states, {} transitions, {} delayed-dispatch witnesses",seen.len(),edges,blocked);
+    // Model the scheduler's FIFO control ordering, independently of storage.
+    // Enqueue two operations; a renewal replaces the deadline receipt.
+    // An old receipt must not launch a guest after that renewal executes.
+    #[derive(Clone,Copy,Debug,Eq,PartialEq)]
+    enum Job { Renew, PumpOld, PumpNew }
+    let jobs=[Job::Renew,Job::PumpOld,Job::PumpNew];
+    let mut orders=0u64;let mut stale=0u64;let mut reorder_witnesses=0u64;
+    for a in jobs { for b in jobs { for c in jobs {
+        let queue=[a,b,c];
+        let mut current=1u8;let mut launches=0u8;
+        for job in queue {
+            match job {
+                Job::Renew => current=2,
+                Job::PumpOld if current==1 => launches+=1,
+                Job::PumpNew if current==2 => launches+=1,
+                Job::PumpOld | Job::PumpNew => stale+=1,
+            }
+        }
+        let expected=queue.iter().enumerate().filter(|(i,job)|{
+            let renewed=queue[..*i].contains(&Job::Renew);
+            matches!(job,Job::PumpOld)&&!renewed || matches!(job,Job::PumpNew)&&renewed
+        }).count();
+        assert_eq!(usize::from(launches),expected);
+        // A scheduler that always prioritizes renewals over earlier jobs
+        // may admit a different set of requests than strict FIFO.
+        let wrong=if queue.contains(&Job::Renew) {
+            queue.iter().filter(|j|**j==Job::PumpNew).count()
+        } else {queue.iter().filter(|j|**j==Job::PumpOld).count()};
+        if wrong!=expected {reorder_witnesses+=1;}
+        orders+=1;
+    }}}
+    assert!(stale>0&&reorder_witnesses>0);
+    println!("PASS bounded guarded directory ordering: {} queues, {} stale receipts, {} renewal-reorder witnesses",orders,stale,reorder_witnesses);
 }
