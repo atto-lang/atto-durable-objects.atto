@@ -142,4 +142,38 @@ fn main() {
     }
     assert!(witnesses.iter().all(|n|*n>0));
     println!("PASS bounded cooperative retirement: {} states, {} transitions; 2 weakened guards distinguished; witnesses {:?}",states.len(),transitions,witnesses);
+    // Proposed implementation guard is based on a durable generation
+    // assigned at exclusive local lock acquisition, rather than a PID.
+    // Enumerate exact-attempt recovery preconditions independently.
+    let mut recovery_cases=0u64;
+    let mut recovery_mutants=[0u64;5];
+    for epoch in 1..=3u8 { for prior in 0..=3u8 {
+        for generation in 1..=3u8 { for origin in 0..=3u8 {
+            for guarded in [false,true] { for current in [false,true] {
+                for fifo in [false,true] {
+                    let old_epoch=prior>0 && prior<epoch;
+                    let old_generation=origin>0 && origin<generation;
+                    let permitted=guarded && current && fifo && old_epoch && old_generation;
+                    let weakened=[
+                        current && fifo && old_epoch && old_generation,
+                        guarded && fifo && old_epoch && old_generation,
+                        guarded && current && old_epoch && old_generation,
+                        guarded && current && fifo && old_generation,
+                        guarded && current && fifo && old_epoch,
+                    ];
+                    if permitted {
+                        assert!(guarded && current && fifo);
+                        assert!(prior<epoch && origin<generation);
+                        assert!(prior>0 && origin>0);
+                    }
+                    for (i,m) in weakened.iter().enumerate() {
+                        if *m && !permitted { recovery_mutants[i]+=1; }
+                    }
+                    recovery_cases+=1;
+                }
+            }}
+        }}
+    }}
+    assert!(recovery_mutants.iter().all(|n|*n>0));
+    println!("PASS bounded generation-bound recovery: {} cases; 5 weakened guards distinguished; witnesses {:?}",recovery_cases,recovery_mutants);
 }
