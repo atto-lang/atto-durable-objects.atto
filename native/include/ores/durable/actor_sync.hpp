@@ -2,6 +2,8 @@
 
 #include <sqlite3.h>
 #include "ores/durable/snapshot_admission_v1.hpp"
+#include "ores/durable/controller_lock_v1.hpp"
+#include <memory>
 #include <cstddef>
 #include <charconv>
 #include <algorithm>
@@ -149,7 +151,7 @@ struct SyncLimits {
 
 class SqliteActorSync final {
 public:
-    explicit SqliteActorSync(const std::string& path, SyncLimits limits = {}) : limits_(limits) {
+    explicit SqliteActorSync(const std::string& path, SyncLimits limits = {}, bool guarded_leases_v1=false) : limits_(limits) {
         if (limits_.state_bytes == 0 || limits_.command_bytes == 0 ||
             limits_.reply_bytes == 0 ||
             limits_.feed_bytes < limits_.state_bytes + 2 * max_label ||
@@ -171,7 +173,9 @@ public:
             limits_.reply_bytes > static_cast<std::size_t>(std::numeric_limits<int>::max()))
             throw std::invalid_argument("invalid actor sync resource limits");
         if (path.empty()) throw std::invalid_argument("empty sync store path");
-        const int rc = sqlite3_open_v2(path.c_str(), &db_,
+        if(guarded_leases_v1) controller_guard_v1_=std::make_unique<ControllerLockV1>(path);
+        const auto& opened_path=controller_guard_v1_?controller_guard_v1_->path():path;
+        const int rc = sqlite3_open_v2(opened_path.c_str(), &db_,
             SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nullptr);
         if (rc != SQLITE_OK) {
             const std::string why = db_ ? sqlite3_errmsg(db_) : "sqlite open failed";
@@ -276,6 +280,19 @@ public:
             exec("CREATE TABLE IF NOT EXISTS sync_mail_attempt("
                  "sequence INTEGER PRIMARY KEY, epoch INTEGER NOT NULL CHECK(epoch>0),"
                  "FOREIGN KEY(sequence) REFERENCES sync_inbox(sequence) ON DELETE CASCADE)");
+            exec("CREATE TABLE IF NOT EXISTS sync_guard_generation_v1(singleton INTEGER PRIMARY KEY CHECK(singleton=1),generation INTEGER NOT NULL CHECK(generation>0))");
+            exec("CREATE TABLE IF NOT EXISTS sync_guarded_actor_v1(tenant TEXT NOT NULL,space TEXT NOT NULL,actor_type TEXT NOT NULL,id TEXT NOT NULL,"
+                 "PRIMARY KEY(tenant,space,actor_type,id),FOREIGN KEY(tenant,space,actor_type,id) REFERENCES sync_leases_v1(tenant,space,actor_type,id)) WITHOUT ROWID");
+            exec("CREATE TABLE IF NOT EXISTS sync_guarded_attempt_v1(sequence INTEGER PRIMARY KEY,generation INTEGER NOT NULL CHECK(generation>0),"
+                 "FOREIGN KEY(sequence) REFERENCES sync_mail_attempt(sequence) ON DELETE CASCADE)");
+            if(controller_guard_v1_) {
+                Statement q(db_,"SELECT generation FROM sync_guard_generation_v1 WHERE singleton=1");
+                const auto old=q.step()==SQLITE_ROW?q.number(0):0;
+                if(old<0||old==std::numeric_limits<std::int64_t>::max())throw std::logic_error("controller generation exhausted");
+                guard_generation_v1_=old+1;
+                Statement w(db_,"INSERT INTO sync_guard_generation_v1 VALUES(1,?) ON CONFLICT(singleton) DO UPDATE SET generation=excluded.generation");
+                w.i64(1,guard_generation_v1_);w.done();
+            }
             // A managed controller binds its entire canonical deployment
             // manifest before starting any workers. No implicit adoption.
             exec("CREATE TABLE IF NOT EXISTS sync_deployment("
@@ -538,7 +555,14 @@ public:
         tx.commit();return expected_version+1;
     }
 
-    // Experimental direct-state-only leased profile. Creates fresh actors only;
+    // Trusted process runner borrows this descriptor and must retain the
+    // same open file description throughout guest execution, including exec.
+    int leased_controller_guard_fd_v1() const {
+        if(!controller_guard_v1_)throw std::logic_error("no leased controller guard");
+        return controller_guard_v1_->fd();
+    }
+
+    // Experimental leased profile. Creates fresh actors only;
     // existing legacy state cannot be silently converted. Same-host trusted clock.
     SyncLeaseV1 claim_leased_v1(const SyncKey& key,std::string_view owner,
                                std::int64_t now,std::int64_t duration) {
@@ -553,6 +577,8 @@ public:
         }
         const auto lease=lease_row_v1(key);
         if(epoch!=0 && !lease)throw std::logic_error("legacy actor cannot adopt leased profile");
+        if(lease && guarded_actor_v1(key)!=static_cast<bool>(controller_guard_v1_))
+            throw std::logic_error("lease guard profile mismatch");
         if(lease && lease->second>now)throw std::logic_error("active lease busy");
         if(epoch==std::numeric_limits<std::int64_t>::max())throw std::overflow_error("lease epoch exhausted");
         ++epoch;
@@ -570,6 +596,10 @@ public:
             Statement w(db_,"INSERT INTO sync_leases_v1 VALUES(?,?,?,?,?,?) ON CONFLICT(tenant,space,actor_type,id) "
                             "DO UPDATE SET owner=excluded.owner,deadline=excluded.deadline");
             bind_key(w,key);w.text(5,owner);w.i64(6,now+duration);w.done();
+        }
+        if(!lease && controller_guard_v1_) {
+            Statement w(db_,"INSERT INTO sync_guarded_actor_v1 VALUES(?,?,?,?)");
+            bind_key(w,key);w.done();
         }
         (void)snapshot_locked(key,true);
         tx.commit();return {key,std::string(owner),epoch,now+duration};
@@ -1308,6 +1338,10 @@ public:
             Statement write(db_,"INSERT INTO sync_mail_attempt VALUES(?,?)");
             write.i64(1,mail.sequence);write.i64(2,epoch);write.done();
         }
+        if(lease_use && controller_guard_v1_) {
+            Statement write(db_,"INSERT INTO sync_guarded_attempt_v1 VALUES(?,?)");
+            write.i64(1,mail.sequence);write.i64(2,guard_generation_v1_);write.done();
+        }
         if(version) {
             Statement write(db_,"INSERT INTO sync_attempt_policy VALUES(?,?)");
             write.i64(1,mail.sequence);write.i64(2,version);write.done();
@@ -1324,6 +1358,18 @@ public:
     // No state, success receipt or outbox mutation in this transaction.
     bool fail_mail(const SyncMail& mail,std::int64_t epoch,std::int64_t now_ms,
                    const SyncLeaseUseV1* lease_use=nullptr) {
+        return fail_mail_impl_v1(mail,epoch,now_ms,lease_use,false);
+    }
+
+    // Only a NEW controller generation may settle a surviving guarded
+    // attempt from an earlier generation and epoch. No raw PID or timeout
+    // is accepted as physical retirement evidence.
+    bool recover_retired_mail_v1(const SyncMail& mail,const SyncLeaseUseV1& use) {
+        return fail_mail_impl_v1(mail,use.receipt.epoch,use.now,&use,true);
+    }
+private:
+    bool fail_mail_impl_v1(const SyncMail& mail,std::int64_t epoch,std::int64_t now_ms,
+                           const SyncLeaseUseV1* lease_use,bool recovery) {
         validate_key(mail.key);
         if(epoch<=0 || now_ms<0 || mail.failures<0 || mail.failures>=3 ||
            now_ms<mail.retry_at_ms || mail.attempt_epoch<0 || mail.attempt_epoch>epoch ||
@@ -1333,8 +1379,18 @@ public:
         if(lease_use){if(lease_use->now!=now_ms)throw std::invalid_argument("mail clock mismatch");observe_lease_clock_v1(now_ms);}
         Tx tx(*this);
         require_mail_lease_v1(mail.key,epoch,lease_use);
-        if(lease_use && mail.attempt_epoch!=epoch)throw std::logic_error("leased failure requires current attempt; prior attempt recovery not supported");
         if(!mail_matches_locked(mail)) throw std::logic_error("stale mailbox failure token");
+        if(recovery) {
+            if(!lease_use||!controller_guard_v1_||!guarded_actor_v1(mail.key)||
+               mail.attempt_epoch<=0||mail.attempt_epoch>=epoch)
+                throw std::logic_error("retired attempt requires a newer guarded epoch");
+            Statement q(db_,"SELECT generation FROM sync_guarded_attempt_v1 WHERE sequence=?");
+            q.i64(1,mail.sequence);
+            if(q.step()!=SQLITE_ROW||q.number(0)<=0||q.number(0)>=guard_generation_v1_)
+                throw std::logic_error("retired attempt lacks earlier controller generation");
+        } else if(lease_use && mail.attempt_epoch!=epoch) {
+            throw std::logic_error("leased failure requires current attempt; use guarded recovery");
+        }
         const auto failures=mail.failures+1;
         const bool dead=failures==3;
         const auto retry_at=dead?0:now_ms+100*failures;
@@ -1351,6 +1407,7 @@ public:
         tx.commit();return dead;
     }
 
+public:
     // Policy denial is terminal and distinct from retry exhaustion in
     // admission responses. The retry table's dead sentinel releases the
     // completion reservation; no state, receipt or outbox is manufactured.
@@ -1863,6 +1920,8 @@ private:
     }
     static constexpr std::size_t max_label = 256;
     const SyncLimits limits_;
+    std::unique_ptr<ControllerLockV1> controller_guard_v1_;
+    std::int64_t guard_generation_v1_=0;
     sqlite3* db_ = nullptr;
     std::mutex mu_;
     static void label(std::string_view s) {
@@ -2059,10 +2118,15 @@ private:
         bind_key(q,key);if(q.step()!=SQLITE_ROW)return std::nullopt;
         return std::make_pair(q.str(0),q.number(1));
     }
+    bool guarded_actor_v1(const SyncKey& key) {
+        Statement q(db_,"SELECT 1 FROM sync_guarded_actor_v1 WHERE tenant=? AND space=? AND actor_type=? AND id=?");
+        bind_key(q,key);return q.step()==SQLITE_ROW;
+    }
     void require_lease_v1(const SyncKey& key,std::int64_t epoch,const SyncLeaseUseV1* use) {
         const auto row=lease_row_v1(key);
         if(!row && !use)return;
         if(!row||!use)throw std::logic_error("leased profile requires current receipt");
+        if(guarded_actor_v1(key)!=static_cast<bool>(controller_guard_v1_))throw std::logic_error("lease guard profile mismatch");
         const auto& r=use->receipt;
         lease_clock_v1(use->now);
         if(r.key.tenant!=key.tenant||r.key.name_space!=key.name_space||
