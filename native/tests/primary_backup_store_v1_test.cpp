@@ -555,8 +555,23 @@ int main(){
   while(observer.snapshot(mb).revision!=2&&CounterDirectory::Clock::now()<second_limit)
    std::this_thread::sleep_for(std::chrono::milliseconds(10));
   assert(observer.snapshot(mb).bytes=="7"&&a_calls==1&&b_calls==2);
+  denied([&]{(void)directory.unregister_guarded_supervision_v1(ma);});
+  auto returned=directory.unregister_guarded_supervision_v1(mb);
+  denied([&]{(void)directory.supervised_admit_v1(mb,"removed",1,1);});
+  denied([&]{(void)directory.unregister_guarded_supervision_v1(mb);});
+  // Removed from polling only: the exact returned lease remains usable
+  // through the explicit control API, and can be registered again.
+  assert(directory.admit_guarded_v1(returned,"manual",1,1).get().sequence>0);
+  auto manual=directory.pump_guarded_v1(returned).get();
+  assert(manual.receipt&&manual.receipt->reply=="8"&&b_calls==3);
+  directory.register_guarded_supervision_v1(returned);
+  assert(directory.supervised_admit_v1(mb,"registered",1,1).sequence>0);
+  const auto third_limit=CounterDirectory::Clock::now()+std::chrono::seconds(5);
+  while(observer.snapshot(mb).revision!=4&&CounterDirectory::Clock::now()<third_limit)
+   std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  assert(observer.snapshot(mb).bytes=="9"&&a_calls==1&&b_calls==4);
  }
- {SqliteActorSync s(multi_db,{},true);assert(s.snapshot(ma).revision==0&&s.snapshot(mb).revision==2);}
+ {SqliteActorSync s(multi_db,{},true);assert(s.snapshot(ma).revision==0&&s.snapshot(mb).revision==4);}
  // Renewal-only maintenance must not touch persisted attempts, invoke a
  // guest, or reuse old receipts. Sample synthetic trusted time exactly.
  const auto maintenance_db=std::string(dir)+"/guarded-maintenance.sqlite";
@@ -586,6 +601,24 @@ int main(){
   assert(!s.pending_leased_mail_v1(SyncLeaseUseV1{rb2.lease,now}));
   denied([&]{(void)s.pending_leased_mail_v1(SyncLeaseUseV1{b,now});});
   assert(s.snapshot(ka).revision==0&&s.snapshot(kb).revision==0);
+ }
+ // Emptying the registry does not end the service or create a second
+ // poller. Re-registration uses the existing polling thread.
+ const auto removal_db=std::string(dir)+"/guarded-removal.sqlite";
+ {
+  CounterDirectory directory(removal_db,runner,allow,16,4,1,{}, {}, {},manifest,false,{},false,{},true);
+  auto receipt=directory.claim_guarded_v1(dk,"remove",60000).get();
+  directory.start_guarded_supervision_v1(receipt,std::chrono::milliseconds(10),60000,20000);
+  auto returned=directory.unregister_guarded_supervision_v1(dk);
+  denied([&]{directory.start_guarded_supervision_v1(returned,std::chrono::milliseconds(10),60000,20000);});
+  denied([&]{(void)directory.supervised_admit_v1("empty",1,1);});
+  directory.register_guarded_supervision_v1(returned);
+  assert(directory.supervised_admit_v1(dk,"after-empty",1,2).sequence>0);
+  SqliteActorSync observer(removal_db);
+  const auto limit=CounterDirectory::Clock::now()+std::chrono::seconds(5);
+  while(observer.snapshot(dk).revision!=1&&CounterDirectory::Clock::now()<limit)
+   std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  assert(observer.snapshot(dk).bytes=="2");
  }
  std::filesystem::remove_all(dir);
 }
