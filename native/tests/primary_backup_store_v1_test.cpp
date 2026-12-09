@@ -1,4 +1,5 @@
 #include "ores/durable/primary_backup_store_v1.hpp"
+#include "ores/durable/actor_sync.hpp"
 #include <cassert>
 #include <csignal>
 #include <cerrno>
@@ -117,6 +118,50 @@ int main(){
   assert(s.commit(t1,2,0,"op","inc","v1","1","inc","one").revision==1);
   bool full=false;try{(void)s.commit(t2,3,0,"op","inc","v1","1","inc","one");}catch(const std::length_error&){full=true;}assert(full);
   assert(s.snapshot(k2).revision==0&&s.snapshot(k2).state=="0");
+ }
+ // Direct-state leased authority uses the canonical sync_objects transaction.
+ const std::string sync_db=std::string(dir)+"/leased-sync.sqlite";
+ const SyncKey sk{"tenant","ns","Counter","leased"}, legacy{"tenant","ns","Counter","legacy"}, other{"other","ns","Counter","leased"};
+ auto denied=[](auto&& fn){bool rejected=false;try{fn();}catch(const std::logic_error&){rejected=true;}assert(rejected);};
+ {SqliteActorSync a(sync_db),b(sync_db);
+  auto first=a.claim_leased_v1(sk,"A",1,10);
+  assert(first.epoch==1&&first.deadline==11);
+  denied([&]{(void)b.claim_leased_v1(sk,"A",2,10);});
+  denied([&]{b.activate(sk,99);});
+  denied([&]{(void)b.activate_next(sk);});
+  denied([&]{(void)b.commit(sk,first.epoch,0,"op","inc","v1","1","one");});
+  denied([&]{(void)b.admit_mail(sk,first.epoch,"mail","inc","v1");});
+  denied([&]{(void)b.set_alarm(sk,first.epoch,0,5);});
+  SyncLeaseUseV1 use{first,3};
+  auto r=a.commit(sk,first.epoch,0,"op","inc","v1","1","one",false,nullptr,0,nullptr,nullptr,nullptr,&use);
+  assert(r.revision==1&&!r.duplicate);
+  auto renewed=b.renew_leased_v1(first,4,10);
+  assert(renewed.epoch==1&&renewed.deadline==14);
+  use.now=5;
+  denied([&]{(void)a.lookup_receipt(sk,first.epoch,"op","inc","v1",nullptr,nullptr,&use);});
+  denied([&]{(void)a.commit(sk,first.epoch,1,"op2","inc","v1","2","two",false,nullptr,0,nullptr,nullptr,nullptr,&use);});
+  SyncLeaseUseV1 current{renewed,6};
+  auto replay=a.lookup_receipt(sk,renewed.epoch,"op","inc","v1",nullptr,nullptr,&current);
+  assert(replay&&replay->duplicate&&replay->reply=="one");
+  denied([&]{(void)a.compact(sk,renewed.epoch,1);});
+  auto other_lease=b.claim_leased_v1(other,"B",6,10);
+  SyncLeaseUseV1 foreign{other_lease,6};
+  denied([&]{(void)a.commit(sk,renewed.epoch,1,"op2","inc","v1","2","two",false,nullptr,0,nullptr,nullptr,nullptr,&foreign);});
+  a.activate(legacy,1);
+  denied([&]{(void)b.claim_leased_v1(legacy,"B",6,10);});
+  assert(a.commit(legacy,1,0,"legacy-op","inc","v1","1","one").revision==1);
+  SyncLeaseUseV1 expired{renewed,14};
+  denied([&]{(void)a.commit(sk,renewed.epoch,1,"op2","inc","v1","2","two",false,nullptr,0,nullptr,nullptr,nullptr,&expired);});
+  assert(a.snapshot(sk).revision==1);
+ }
+ {SqliteActorSync a(sync_db);
+  auto successor=a.claim_leased_v1(sk,"B",14,10);
+  assert(successor.epoch==2&&a.snapshot(sk).bytes=="1");
+  SyncLeaseUseV1 use{successor,15};
+  auto replay=a.lookup_receipt(sk,successor.epoch,"op","inc","v1",nullptr,nullptr,&use);
+  assert(replay&&replay->reply=="one");
+  auto r=a.commit(sk,successor.epoch,1,"op2","inc","v1","2","two",false,nullptr,0,nullptr,nullptr,nullptr,&use);
+  assert(r.revision==2&&a.snapshot(sk).bytes=="2");
  }
  std::filesystem::remove_all(dir);
 }
