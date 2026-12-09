@@ -259,4 +259,28 @@ fn main() {
     }}}
     assert!(stale>0&&reorder_witnesses>0);
     println!("PASS bounded guarded directory ordering: {} queues, {} stale receipts, {} renewal-reorder witnesses",orders,stale,reorder_witnesses);
+    // Finite oracle for the supervisor tick. A successful renewal remains
+    // authoritative even if subsequent dispatch has an unknown outcome.
+    // Abstract arithmetic only; storage and trusted clock are assumptions.
+    let mut ticks=0u64;
+    let mut lost_receipt_witnesses=0u64;
+    let mut expired_renewal_witnesses=0u64;
+    for deadline in 1..=6u8 { for now in 0..=6u8 {
+        for duration in 1..=6u8 { for margin in 0..duration {
+            for exact in [false,true] { for fault in [false,true] {
+                let valid=exact && now<deadline;
+                let renew=valid && deadline-now<=margin;
+                let returned=if renew {now+duration}else{deadline};
+                if renew {assert!(returned>deadline);}
+                let settled=valid && !fault;
+                if !valid {assert!(!renew && !settled);}
+                if fault {assert!(!settled);}
+                if renew && fault && returned!=deadline {lost_receipt_witnesses+=1;}
+                if exact && now>=deadline {expired_renewal_witnesses+=1;}
+                ticks+=1;
+            }}
+        }}
+    }}
+    assert!(lost_receipt_witnesses>0 && expired_renewal_witnesses>0);
+    println!("PASS bounded supervisor tick: {} cases; lost-receipt witnesses {}, expired-renewal witnesses {}",ticks,lost_receipt_witnesses,expired_renewal_witnesses);
 }
