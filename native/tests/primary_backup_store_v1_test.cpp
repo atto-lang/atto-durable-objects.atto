@@ -1,3 +1,4 @@
+#include <atomic>
 #include "ores/durable/primary_backup_store_v1.hpp"
 #include "ores/durable/actor_sync.hpp"
 #include "ores/durable/controller_lock_v1.hpp"
@@ -488,5 +489,38 @@ int main(){
   assert(result.renewed&&result.lease.deadline>t.deadline&&result.step&&result.step->receipt&&result.step->receipt->reply=="2"&&!result.unresolved);
   denied([&]{(void)directory.tick_guarded_v1(t,60000,20000).get();});
  }
+ // One registered background supervisor owns the renewal receipt and
+ // serializes ingress with polling. Unknown execution faults stop polling.
+ const auto supervised_db=std::string(dir)+"/guarded-supervised.sqlite";
+ std::atomic<int> supervised_calls{0};
+ {
+  auto supervised_runner=CounterDirectory::KeyedGuest([&](const SyncKey& k,auto n,auto op,auto d)->std::int64_t{
+   assert(k.object_id==dk.object_id&&op==1);
+   ++supervised_calls;
+   if(d==3)throw std::runtime_error("unknown worker outcome");
+   return n+d;
+  });
+  CounterDirectory directory(supervised_db,supervised_runner,allow,16,4,1,{}, {}, {},manifest,false,{},false,{},true);
+  auto lease=directory.claim_guarded_v1(dk,"supervisor",10000).get();
+  denied([&]{directory.start_guarded_supervision_v1(lease,std::chrono::milliseconds(0),60000,20000);});
+  directory.start_guarded_supervision_v1(lease,std::chrono::milliseconds(10),60000,20000);
+  denied([&]{directory.start_guarded_supervision_v1(lease,std::chrono::milliseconds(10),60000,20000);});
+  assert(directory.supervised_admit_v1("first",1,2).sequence>0);
+  SqliteActorSync observer(supervised_db);
+  const auto limit=CounterDirectory::Clock::now()+std::chrono::seconds(5);
+  while(observer.snapshot(dk).revision!=1&&CounterDirectory::Clock::now()<limit)
+   std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  assert(observer.snapshot(dk).bytes=="2"&&supervised_calls==1);
+  assert(directory.supervised_admit_v1("unknown",1,3).sequence>0);
+  const auto fault_limit=CounterDirectory::Clock::now()+std::chrono::seconds(5);
+  while(!directory.guarded_supervisor_fault_v1()&&CounterDirectory::Clock::now()<fault_limit)
+   std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  assert(directory.guarded_supervisor_fault_v1()&&supervised_calls==2);
+  denied([&]{(void)directory.supervised_admit_v1("later",1,4);});
+  std::this_thread::sleep_for(std::chrono::milliseconds(30));
+  assert(supervised_calls==2&&observer.snapshot(dk).revision==1);
+ }
+ // Destruction joins the poller before releasing the controller lock.
+ {SqliteActorSync s(supervised_db,{},true);assert(s.snapshot(dk).revision==1&&s.snapshot(dk).bytes=="2");}
  std::filesystem::remove_all(dir);
 }
