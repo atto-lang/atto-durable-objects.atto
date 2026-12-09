@@ -626,6 +626,27 @@ public:
             validate(receipt.key);return r;
         });
     }
+    // Explicit supervisor tick: automatic renewal at the configured margin,
+    // followed by at most one mailbox action on the same serialized lane.
+    std::future<CounterTurn::GuardedTickV1> tick_guarded_v1(SyncLeaseV1 receipt,
+            std::int64_t duration,std::int64_t margin) {
+        if(!guarded_mode_v1_)throw std::logic_error("guarded directory disabled");
+        validate(receipt.key);const auto id=identity(receipt.key);
+        return submit(id,[this,receipt=std::move(receipt),duration,margin]{
+            validate(receipt.key);
+            auto invoke=guarded_guest(receipt.key);
+            auto checked=[&](auto n,auto op,auto d){
+                validate(receipt.key);auto r=invoke(n,op,d);validate(receipt.key);return r;
+            };
+            auto result=CounterTurn::tick_guarded_mail_v1(store_,receipt,duration,margin,
+                    checked,[]{return unix_ms();});
+            // Trusted supervisor retains the current receipt even when an
+            // authorization change makes the operation outcome uncertain.
+            try {validate(receipt.key);}
+            catch(...) {result.step.reset();result.unresolved=std::current_exception();}
+            return result;
+        });
+    }
     std::future<Reply> send(SyncKey k,std::string request,std::int64_t op,std::int64_t delta) {
         if(request.compare(0,11,"@principal:")==0)
             throw std::invalid_argument("reserved principal request identity");
