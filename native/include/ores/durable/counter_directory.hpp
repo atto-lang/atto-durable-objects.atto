@@ -113,6 +113,27 @@ private:
     bool alarm_stop_=false;
     std::exception_ptr alarm_fault_;
     std::thread alarm_worker_;
+    // One explicitly registered guarded actor per directory in v1. Keep
+    // receipt ownership and admission serialized with the polling thread.
+    std::mutex supervisor_mu_v1_;
+    std::condition_variable supervisor_wake_v1_;
+    std::optional<SyncLeaseV1> supervisor_receipt_v1_;
+    std::exception_ptr supervisor_fault_v1_;
+    bool supervisor_stop_v1_=false;
+    std::thread supervisor_worker_v1_;
+    void supervisor_loop_v1(std::chrono::milliseconds interval,std::int64_t duration,std::int64_t margin) {
+        std::unique_lock<std::mutex> lock(supervisor_mu_v1_);
+        while(!supervisor_stop_v1_ && !supervisor_fault_v1_) {
+            try {
+                auto result=tick_guarded_v1(*supervisor_receipt_v1_,duration,margin).get();
+                supervisor_receipt_v1_=std::move(result.lease);
+                if(result.unresolved)supervisor_fault_v1_=result.unresolved;
+                else if(!result.step)throw std::logic_error("supervisor tick returned no outcome");
+            } catch(...) {supervisor_fault_v1_=std::current_exception();}
+            if(supervisor_fault_v1_)break;
+            supervisor_wake_v1_.wait_for(lock,interval,[this]{return supervisor_stop_v1_;});
+        }
+    }
     static std::int64_t unix_ms() {
         return std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::system_clock::now().time_since_epoch()).count();
@@ -571,6 +592,9 @@ public:
     CounterDirectory(const CounterDirectory&)=delete;
     CounterDirectory& operator=(const CounterDirectory&)=delete;
     ~CounterDirectory() {
+        {std::lock_guard<std::mutex> lock(supervisor_mu_v1_);supervisor_stop_v1_=true;}
+        supervisor_wake_v1_.notify_all();
+        if(supervisor_worker_v1_.joinable())supervisor_worker_v1_.join();
         {std::lock_guard<std::mutex> lock(mail_mu_);mail_stop_=true;}
         mail_wake_.notify_all();
         {std::lock_guard<std::mutex> lock(alarm_mu_);alarm_stop_=true;}
@@ -646,6 +670,38 @@ public:
             catch(...) {result.step.reset();result.unresolved=std::current_exception();}
             return result;
         });
+    }
+    // Trusted host opts one actor into bounded background polling. Once
+    // registered, use supervised_admit_v1 for this actor; do not mix raw
+    // claim/renew/pump calls with supervisor-owned receipt management.
+    // The directory and synchronous runner must outlive each accepted turn.
+    void start_guarded_supervision_v1(SyncLeaseV1 receipt,std::chrono::milliseconds interval,
+                                      std::int64_t duration,std::int64_t margin) {
+        if(!guarded_mode_v1_)throw std::logic_error("guarded directory disabled");
+        validate(receipt.key);
+        if(duration<=0||duration>60000||margin<=0||margin>=duration||
+           interval.count()<=0||interval.count()>1000||interval.count()>=margin)
+            throw std::invalid_argument("invalid supervisor interval or renewal policy");
+        std::lock_guard<std::mutex> lock(supervisor_mu_v1_);
+        if(supervisor_receipt_v1_||supervisor_stop_v1_)
+            throw std::logic_error("guarded supervisor already registered or stopped");
+        supervisor_receipt_v1_=std::move(receipt);
+        try {
+            supervisor_worker_v1_=std::thread([this,interval,duration,margin]{
+                supervisor_loop_v1(interval,duration,margin);
+            });
+        } catch(...) {supervisor_receipt_v1_.reset();throw;}
+    }
+    SyncAdmission supervised_admit_v1(std::string request,std::int64_t op,std::int64_t delta) {
+        std::lock_guard<std::mutex> lock(supervisor_mu_v1_);
+        if(!supervisor_receipt_v1_||supervisor_stop_v1_||supervisor_fault_v1_)
+            throw std::logic_error("guarded supervisor unavailable");
+        return admit_guarded_v1(*supervisor_receipt_v1_,std::move(request),op,delta).get();
+    }
+    // Trusted diagnostics only, may wait for the current bounded turn.
+    std::exception_ptr guarded_supervisor_fault_v1() {
+        std::lock_guard<std::mutex> lock(supervisor_mu_v1_);
+        return supervisor_fault_v1_;
     }
     std::future<Reply> send(SyncKey k,std::string request,std::int64_t op,std::int64_t delta) {
         if(request.compare(0,11,"@principal:")==0)
