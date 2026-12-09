@@ -258,23 +258,31 @@ public:
         std::optional<GuardedStepV1> step;
         std::exception_ptr unresolved;
     };
-    template<class Guest,class TrustedClock>
-    static GuardedTickV1 tick_guarded_mail_v1(SqliteActorSync& store,
-            SyncLeaseV1 lease,std::int64_t duration,std::int64_t margin,
-            Guest&& guest,TrustedClock&& clock) {
+    // Renewal-only control step. It never dispatches, resolves, or clears
+    // a mailbox attempt. Serialize with any execution using this receipt.
+    struct GuardedRenewalV1 {
+        SyncLeaseV1 lease;
+        bool renewed;
+    };
+    template<class TrustedClock>
+    static GuardedRenewalV1 maintain_guarded_lease_v1(SqliteActorSync& store,
+            SyncLeaseV1 lease,std::int64_t duration,std::int64_t margin,TrustedClock&& clock) {
         if(duration<=0||duration>60000||margin<0||margin>=duration)
             throw std::invalid_argument("invalid guarded renewal policy");
         (void)store.leased_controller_guard_fd_v1();
         if(lease.key.actor_type!="Counter")throw std::invalid_argument("unexpected guarded actor type");
         const auto now=clock();
-        // Persist observed time and validate exact receipt even when idle.
-        // This also rejects expired receipts before the subtraction below.
         (void)store.pending_leased_mail_v1(SyncLeaseUseV1{lease,now});
-        GuardedTickV1 result{std::move(lease),false,std::nullopt,nullptr};
-        if(result.lease.deadline-now<=margin) {
-            result.lease=store.renew_leased_v1(result.lease,now,duration);
-            result.renewed=true;
-        }
+        if(lease.deadline-now<=margin)
+            return {store.renew_leased_v1(lease,now,duration),true};
+        return {std::move(lease),false};
+    }
+    template<class Guest,class TrustedClock>
+    static GuardedTickV1 tick_guarded_mail_v1(SqliteActorSync& store,
+            SyncLeaseV1 lease,std::int64_t duration,std::int64_t margin,
+            Guest&& guest,TrustedClock&& clock) {
+        auto maintenance=maintain_guarded_lease_v1(store,std::move(lease),duration,margin,clock);
+        GuardedTickV1 result{std::move(maintenance.lease),maintenance.renewed,std::nullopt,nullptr};
         try {
             result.step=pump_guarded_mail_v1(store,result.lease,
                 std::forward<Guest>(guest),clock);
