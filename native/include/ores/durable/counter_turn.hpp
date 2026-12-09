@@ -163,6 +163,52 @@ public:
         return receipt;
     }
 
+    // Guarded ordinary mailbox turn. Trusted controller must hold an
+    // exclusive per-actor turn permit across this call, and a process runner
+    // must inherit the store's controller guard for its entire lifetime.
+    // Clock is trusted, sampled independently before dispatch and commit.
+    // Unknown guest/transport failures leave the durable marker unresolved;
+    // they are NOT classified as proof of physical retirement.
+    template<class Guest,class TrustedClock>
+    static std::optional<SyncCommit> run_guarded_mail_v1(SqliteActorSync& store,
+            const SyncMail& mail,const SyncLeaseV1& lease,Guest&& guest,TrustedClock&& clock) {
+        (void)store.leased_controller_guard_fd_v1();
+        if(mail.key.actor_type!="Counter" || mail.schema!=schema || !mail.principal.empty() ||
+           mail.command.size()<3 || mail.command[1]!=':' ||
+           (mail.command[0]!='1' && mail.command[0]!='2') || SqliteActorSync::mail_alarm_effect(mail.command))
+            throw std::logic_error("unsupported guarded counter command");
+        const auto op=static_cast<std::int64_t>(mail.command[0]-'0');
+        const auto delta=decode(std::string_view(mail.command).substr(2));
+        if((op==1 && delta<=0)||(op==2 && delta!=0))
+            throw std::invalid_argument("invalid counter delta");
+        const SyncLeaseUseV1 pre{lease,clock()};
+        if(auto prior=store.lookup_receipt(mail.key,lease.epoch,mail.operation_id,mail.command,schema,nullptr,nullptr,&pre)) {
+            if(prior->reply!="mail_overflow")(void)decode(prior->reply);
+            return prior;
+        }
+        if(mail.attempt_epoch!=0)throw std::logic_error("guarded turn requires unmarked attempt");
+        const auto snapshot=store.snapshot(mail.key);
+        if(snapshot.epoch!=lease.epoch)throw std::logic_error("stale guarded counter owner");
+        std::int64_t committed=0;
+        if(snapshot.revision==0) {
+            if(!snapshot.schema.empty()||!snapshot.bytes.empty())throw std::logic_error("invalid initial counter");
+        } else {
+            if(snapshot.schema!=schema)throw std::logic_error("counter schema migration required");
+            committed=decode(snapshot.bytes);
+        }
+        const SyncLeaseUseV1 dispatch{lease,clock()};
+        const auto started=store.begin_mail(mail,lease.epoch,dispatch.now,&dispatch);
+        const auto next=guest(committed,op,delta);
+        const bool overflow=op==1 && delta>maximum-committed;
+        if((overflow && next!=-1)||(!overflow && next!=(op==2?committed:committed+delta)))
+            throw std::logic_error("invalid guarded guest transition");
+        const auto state=std::to_string(overflow?committed:next);
+        const auto reply=overflow?std::string("mail_overflow"):state;
+        const SyncLeaseUseV1 publish{lease,clock()};
+        return store.commit(mail.key,lease.epoch,snapshot.revision,mail.operation_id,mail.command,
+            schema,state,reply,false,nullptr,publish.now,&started,nullptr,&snapshot,&publish);
+    }
+
     // Durable command encoding is canonical and bounded before guest entry.
     template<class Guest>
     static std::optional<SyncCommit> run_mail(SqliteActorSync& store,const SyncMail& mail,
