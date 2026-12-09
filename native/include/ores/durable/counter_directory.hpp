@@ -714,7 +714,7 @@ public:
         };
         authorize_request();check_policy();
         const auto id=identity(k);
-        return submit(id,[this,id,k=std::move(k),request=std::move(request),op,delta,
+        return submit(id,[this,id,k=std::move(k),request=std::move(request),op,
                           principal=std::move(principal),authorize_request=std::move(authorize_request),command]{
             auto authorized=[&]{
                 validate(k);authorize_request();
