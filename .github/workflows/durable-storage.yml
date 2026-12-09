@@ -19,14 +19,16 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
-      - name: Verify physical source identity at exact PR head
-        env:
-          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
-        run: bash scripts/verify_ci_checkout_head.sh
+          EXPECTED_HEAD="$EXPECTED_SHA" bash scripts/verify_ci_checkout_head.sh
       - name: Exercise adversarial Git checkout identity cases
         run: python3 -B -m unittest discover -s tests -p test_ci_checkout_head_20261106.py -v
       - name: Install SQLite development library
         run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
+      - name: Execute focused history guard under sanitizers
+        run: |
+          set -euo pipefail
+          g++ -std=c++17 -O1 -g -Wall -Wextra -Wpedantic -Werror -UNDEBUG -fsanitize=address,undefined -fno-omit-frame-pointer -no-pie -Inative/include native/tests/snapshot_admission_v1_test.cpp -lsqlite3 -o "$RUNNER_TEMP/snapshot-history"
+          ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 timeout 30 "$RUNNER_TEMP/snapshot-history"
       - name: Configure
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
       - name: Build

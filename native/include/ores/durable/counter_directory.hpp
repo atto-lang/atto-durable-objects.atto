@@ -1,5 +1,6 @@
 #pragma once
 #include "ores/durable/counter_turn.hpp"
+#include "ores/durable/controller_lock_v1.hpp"
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
@@ -12,6 +13,7 @@
 #include <unistd.h>
 #include <future>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <thread>
@@ -57,37 +59,13 @@ private:
         std::int64_t epoch=0; // only its executing turn can install an epoch
         Clock::time_point idle_since=Clock::now();
     };
-    // Lock lifetime spans all workers and the SQLite store. Never unlink the
-    // lock file: unlink/recreate can give two controllers different inodes.
-    // Trusted local directory only; not safe against hostile path replacement.
-    class ControllerLock {
-        std::string db_;
-        int fd_=-1;
-    public:
-        explicit ControllerLock(const std::string& db) {
-            if(db.empty() || db.find('\0')!=std::string::npos)
-                throw std::invalid_argument("invalid controller database path");
-            db_=std::filesystem::weakly_canonical(std::filesystem::absolute(db)).string();
-            struct stat st{};
-            if(::stat(db_.c_str(),&st)==0 && (!S_ISREG(st.st_mode) || st.st_nlink!=1))
-                throw std::logic_error("database must be a regular unaliased file");
-            const auto lock=db_+".controller.lock";
-            fd_=::open(lock.c_str(),O_RDWR|O_CREAT|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK,0600);
-            if(fd_<0) throw std::runtime_error("controller lock open failed");
-            if(::fstat(fd_,&st)!=0 || !S_ISREG(st.st_mode) || st.st_nlink!=1 ||
-               st.st_uid!=::geteuid() || (st.st_mode & 0077)!=0 ||
-               ::flock(fd_,LOCK_EX|LOCK_NB)!=0) {
-                ::close(fd_);fd_=-1;
-                throw std::logic_error("controller lock denied");
-            }
-        }
-        ControllerLock(const ControllerLock&)=delete;
-        ControllerLock& operator=(const ControllerLock&)=delete;
-        ~ControllerLock(){if(fd_>=0)::close(fd_);}
-        const std::string& path() const noexcept {return db_;}
-        int fd() const noexcept {return fd_;}
-    };
-    ControllerLock owner_;
+    static SyncLimits directory_limits_v1(std::size_t active_limit,bool guarded) {
+        SyncLimits limits;
+        if(guarded)limits.actor_keys_per_database=std::min(active_limit,limits.actor_keys_per_database);
+        return limits;
+    }
+    const bool guarded_mode_v1_;
+    std::unique_ptr<ControllerLockV1> owner_;
     SqliteActorSync store_;
     const KeyedGuest guest_;
     const std::string deployment_manifest_;
@@ -108,7 +86,7 @@ private:
     auto guarded_guest(const SyncKey& k,bool precharged=false) {
         return [this,&k,precharged](std::int64_t n,std::int64_t op,std::int64_t d){
             if(rate_enabled_ && !precharged) store_.reserve_guest_start(k.tenant,unix_ms());
-            GuestGuard guard(owner_.fd(),deployment_manifest_);
+            GuestGuard guard(guarded_mode_v1_?store_.leased_controller_guard_fd_v1():owner_->fd(),deployment_manifest_);
             return guest_(k,n,op,d);
         };
     }
@@ -135,6 +113,82 @@ private:
     bool alarm_stop_=false;
     std::exception_ptr alarm_fault_;
     std::thread alarm_worker_;
+    // Bounded registry; one poller, one outstanding tick globally.
+    // Faulted entries remain registered and consume their slot.
+    struct SupervisedActorV1 {
+        SyncLeaseV1 receipt;
+        std::exception_ptr fault;
+    };
+    std::mutex supervisor_mu_v1_;
+    std::condition_variable supervisor_wake_v1_;
+    std::map<Key,SupervisedActorV1> supervised_v1_;
+    std::optional<Key> supervisor_cursor_v1_;
+    bool supervisor_stop_v1_=false;
+    std::thread supervisor_worker_v1_;
+    bool supervisor_tick_pending_v1_=false;
+    void supervisor_loop_v1(std::chrono::milliseconds interval,std::int64_t duration,std::int64_t margin) {
+        std::unique_lock<std::mutex> lock(supervisor_mu_v1_);
+        std::optional<Key> inflight;
+        std::future<CounterTurn::GuardedTickV1> pending;
+        while(!supervisor_stop_v1_ || inflight) {
+            bool collected=false;
+            if(inflight && pending.wait_for(std::chrono::milliseconds(0))==std::future_status::ready) {
+                auto& actor=supervised_v1_.at(*inflight);
+                try {
+                    auto result=pending.get();
+                    actor.receipt=std::move(result.lease);
+                    if(result.unresolved)actor.fault=result.unresolved;
+                    else if(!result.step)throw std::logic_error("supervisor tick returned no outcome");
+                } catch(...) {actor.fault=std::current_exception();}
+                inflight.reset();supervisor_tick_pending_v1_=false;collected=true;
+                supervisor_wake_v1_.notify_all();
+            }
+            if(!supervisor_stop_v1_) {
+                // Never replace the receipt owned by an outstanding tick.
+                // Other slots can be maintained while its guest executes.
+                for(auto& entry:supervised_v1_) {
+                    if(inflight && entry.first==*inflight)continue;
+                    auto& actor=entry.second;
+                    if(actor.fault)continue;
+                    try {
+                        validate(actor.receipt.key);
+                        const auto now=unix_ms();
+                        if(now<0 || actor.receipt.deadline<=now ||
+                           actor.receipt.deadline-now<=margin) {
+                            auto renewed=CounterTurn::maintain_guarded_lease_v1(store_,
+                                actor.receipt,duration,margin,[]{return unix_ms();});
+                            actor.receipt=std::move(renewed.lease);
+                        }
+                    } catch(...) {actor.fault=std::current_exception();}
+                }
+                // Leave a quiescent interval after collecting a result for
+                // waiting ingress and registry operations.
+                if(!inflight && !collected) {
+                    auto it=supervisor_cursor_v1_?supervised_v1_.upper_bound(*supervisor_cursor_v1_):supervised_v1_.begin();
+                    if(it==supervised_v1_.end())it=supervised_v1_.begin();
+                    if(it!=supervised_v1_.end()) {
+                        supervisor_cursor_v1_=it->first;
+                        auto& actor=it->second;
+                        if(!actor.fault) {
+                            try {
+                                inflight=it->first;
+                                pending=tick_guarded_v1(actor.receipt,duration,margin);
+                                supervisor_tick_pending_v1_=true;
+                            } catch(...) {
+                                inflight.reset();actor.fault=std::current_exception();
+                            }
+                        }
+                    }
+                }
+            }
+            if(supervisor_stop_v1_&&!inflight)break;
+            supervisor_wake_v1_.wait_for(lock,interval);
+        }
+    }
+    void wait_supervisor_quiescent_v1(std::unique_lock<std::mutex>& lock) {
+        supervisor_wake_v1_.wait(lock,[this]{return supervisor_stop_v1_||!supervisor_tick_pending_v1_;});
+        if(supervisor_stop_v1_)throw std::logic_error("guarded supervisor stopped");
+    }
     static std::int64_t unix_ms() {
         return std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::system_clock::now().time_since_epoch()).count();
@@ -501,6 +555,7 @@ private:
         return result;
     }
     std::int64_t activate(const Key& id,const SyncKey& k) {
+        if(guarded_mode_v1_)throw std::logic_error("legacy activation disabled in guarded directory");
         {
             std::lock_guard<std::mutex> lock(mu_);
             auto& l=lanes_.at(id);
@@ -546,8 +601,10 @@ public:
                      Clock::duration idle_timeout=Clock::duration::zero(),
                      Clock::duration alarm_interval=Clock::duration::zero(),
                      Clock::duration mail_interval=Clock::duration::zero(),
-                     std::string deployment_manifest={},bool principal_mode=false,PrincipalPolicy mail_policy={},bool transactional_policy=false,CounterTenantLimits tenant_limits={})
-        : owner_(db),store_(owner_.path()),guest_(std::move(guest)),
+                     std::string deployment_manifest={},bool principal_mode=false,PrincipalPolicy mail_policy={},bool transactional_policy=false,CounterTenantLimits tenant_limits={},bool guarded_mode_v1=false)
+        : guarded_mode_v1_(guarded_mode_v1),
+          owner_(guarded_mode_v1?nullptr:std::make_unique<ControllerLockV1>(db)),
+          store_(owner_?owner_->path():db,directory_limits_v1(active_limit,guarded_mode_v1),guarded_mode_v1),guest_(std::move(guest)),
           deployment_manifest_(std::move(deployment_manifest)),authorize_(std::move(authorize)),
           principal_mode_(principal_mode),transactional_policy_(transactional_policy),mail_policy_(std::move(mail_policy)),
           capacity_(capacity),active_limit_(active_limit),
@@ -560,6 +617,11 @@ public:
            (principal_mode_ && ((alarm_interval!=Clock::duration::zero() && (!transactional_policy_ || !mail_policy_)) || (mail_interval!=Clock::duration::zero() && !mail_policy_))) ||
            (!principal_mode_ && mail_policy_) || (transactional_policy_ && !principal_mode_))
             throw std::invalid_argument("invalid directory configuration");
+        if(guarded_mode_v1_ && (workers!=1 || deployment_manifest_.empty() ||
+           principal_mode_ || transactional_policy_ || rate_enabled_ ||
+           tenant_limits.guest_rate.starts!=0 || alarm_interval!=Clock::duration::zero() ||
+           mail_interval!=Clock::duration::zero()))
+            throw std::invalid_argument("guarded directory requires single worker, deployment identity and explicit ordinary-mail scheduling");
         // Reject changed or missing deployment before any activation or replay.
         store_.bind_deployment(deployment_manifest_);
         store_.bind_principal_namespace(principal_mode);
@@ -585,6 +647,9 @@ public:
     CounterDirectory(const CounterDirectory&)=delete;
     CounterDirectory& operator=(const CounterDirectory&)=delete;
     ~CounterDirectory() {
+        {std::lock_guard<std::mutex> lock(supervisor_mu_v1_);supervisor_stop_v1_=true;}
+        supervisor_wake_v1_.notify_all();
+        if(supervisor_worker_v1_.joinable())supervisor_worker_v1_.join();
         {std::lock_guard<std::mutex> lock(mail_mu_);mail_stop_=true;}
         mail_wake_.notify_all();
         {std::lock_guard<std::mutex> lock(alarm_mu_);alarm_stop_=true;}
@@ -594,6 +659,162 @@ public:
         {std::lock_guard<std::mutex> lock(mu_);closed_=true;}
         wake_.notify_all();
         for(auto& t:workers_) t.join(); // drain accepted work
+    }
+    // Trusted controller-only scheduling API. All guarded operations use the
+    // existing bounded FIFO executor. The caller retains its exact receipt
+    // and explicitly drives renewal and pump; no background poller yet.
+    std::future<SyncLeaseV1> claim_guarded_v1(SyncKey k,std::string owner,std::int64_t duration) {
+        if(!guarded_mode_v1_)throw std::logic_error("guarded directory disabled");
+        validate(k);check(owner);const auto id=identity(k);
+        return submit(id,[this,k=std::move(k),owner=std::move(owner),duration]{
+            validate(k);return store_.claim_leased_v1(k,owner,unix_ms(),duration);
+        });
+    }
+    std::future<SyncLeaseV1> renew_guarded_v1(SyncLeaseV1 receipt,std::int64_t duration) {
+        if(!guarded_mode_v1_)throw std::logic_error("guarded directory disabled");
+        validate(receipt.key);const auto id=identity(receipt.key);
+        return submit(id,[this,receipt=std::move(receipt),duration]{
+            validate(receipt.key);return store_.renew_leased_v1(receipt,unix_ms(),duration);
+        });
+    }
+    std::future<SyncAdmission> admit_guarded_v1(SyncLeaseV1 receipt,std::string request,
+                                                std::int64_t op,std::int64_t delta) {
+        if(!guarded_mode_v1_)throw std::logic_error("guarded directory disabled");
+        validate(receipt.key);check(request);
+        if(request.compare(0,7,"@alarm:")==0||request.compare(0,11,"@principal:")==0||
+           (op!=1&&op!=2)||(op==1&&(delta<=0||delta>CounterTurn::maximum))||(op==2&&delta!=0))
+            throw std::invalid_argument("invalid guarded admission");
+        const auto id=identity(receipt.key);
+        return submit(id,[this,receipt=std::move(receipt),request=std::move(request),op,delta]{
+            validate(receipt.key);const SyncLeaseUseV1 use{receipt,unix_ms()};
+            auto admitted=store_.admit_mail(receipt.key,receipt.epoch,request,
+                    std::to_string(op)+":"+std::to_string(delta),CounterTurn::schema,"",&use);
+            validate(receipt.key);return admitted;
+        });
+    }
+    std::future<CounterTurn::GuardedStepV1> pump_guarded_v1(SyncLeaseV1 receipt) {
+        if(!guarded_mode_v1_)throw std::logic_error("guarded directory disabled");
+        validate(receipt.key);const auto id=identity(receipt.key);
+        return submit(id,[this,receipt=std::move(receipt)]{
+            validate(receipt.key);
+            auto invoke=guarded_guest(receipt.key);
+            auto checked=[&](auto n,auto op,auto d){
+                validate(receipt.key);auto result=invoke(n,op,d);validate(receipt.key);return result;
+            };
+            auto r=CounterTurn::pump_guarded_mail_v1(store_,receipt,checked,[]{return unix_ms();});
+            validate(receipt.key);return r;
+        });
+    }
+    // Explicit supervisor tick: automatic renewal at the configured margin,
+    // followed by at most one mailbox action on the same serialized lane.
+    std::future<CounterTurn::GuardedTickV1> tick_guarded_v1(SyncLeaseV1 receipt,
+            std::int64_t duration,std::int64_t margin) {
+        if(!guarded_mode_v1_)throw std::logic_error("guarded directory disabled");
+        validate(receipt.key);const auto id=identity(receipt.key);
+        return submit(id,[this,receipt=std::move(receipt),duration,margin]{
+            validate(receipt.key);
+            auto invoke=guarded_guest(receipt.key);
+            auto checked=[&](auto n,auto op,auto d){
+                validate(receipt.key);auto r=invoke(n,op,d);validate(receipt.key);return r;
+            };
+            auto result=CounterTurn::tick_guarded_mail_v1(store_,receipt,duration,margin,
+                    checked,[]{return unix_ms();});
+            // Trusted supervisor retains the current receipt even when an
+            // authorization change makes the operation outcome uncertain.
+            try {validate(receipt.key);}
+            catch(...) {result.step.reset();result.unresolved=std::current_exception();}
+            return result;
+        });
+    }
+    // Trusted host starts one bounded polling service with a common policy.
+    // Use keyed supervised admission after registration, not raw lease controls.
+    void start_guarded_supervision_v1(SyncLeaseV1 receipt,std::chrono::milliseconds interval,
+                                      std::int64_t duration,std::int64_t margin) {
+        if(!guarded_mode_v1_)throw std::logic_error("guarded directory disabled");
+        validate(receipt.key);
+        if(duration<=0||duration>60000||margin<=0||margin>=duration||
+           interval.count()<=0||interval.count()>1000||interval.count()>=margin)
+            throw std::invalid_argument("invalid supervisor interval or renewal policy");
+        std::lock_guard<std::mutex> lock(supervisor_mu_v1_);
+        if(supervisor_worker_v1_.joinable()||!supervised_v1_.empty()||supervisor_stop_v1_)
+            throw std::logic_error("guarded supervisor already registered or stopped");
+        const auto id=identity(receipt.key);
+        (void)store_.pending_leased_mail_v1(SyncLeaseUseV1{receipt,unix_ms()});
+        supervised_v1_.emplace(id,SupervisedActorV1{std::move(receipt),nullptr});
+        try {
+            supervisor_worker_v1_=std::thread([this,interval,duration,margin]{
+                supervisor_loop_v1(interval,duration,margin);
+            });
+        } catch(...) {supervised_v1_.clear();throw;}
+    }
+    void register_guarded_supervision_v1(SyncLeaseV1 receipt) {
+        if(!guarded_mode_v1_)throw std::logic_error("guarded directory disabled");
+        validate(receipt.key);
+        const auto id=identity(receipt.key);
+        std::unique_lock<std::mutex> lock(supervisor_mu_v1_);
+        wait_supervisor_quiescent_v1(lock);
+        if(!supervisor_worker_v1_.joinable()||supervisor_stop_v1_)
+            throw std::logic_error("guarded supervisor unavailable");
+        if(supervised_v1_.count(id))throw std::logic_error("actor already supervised");
+        if(supervised_v1_.size()>=std::min<std::size_t>(active_limit_,64))
+            throw std::length_error("guarded supervisor registry full");
+        // Check the exact current lease before accepting a registry slot.
+        (void)store_.pending_leased_mail_v1(SyncLeaseUseV1{receipt,unix_ms()});
+        supervised_v1_.emplace(id,SupervisedActorV1{std::move(receipt),nullptr});
+    }
+    // Stop polling a healthy actor and hand its exact current receipt back
+    // to the trusted caller. The poller and supervised ingress hold the
+    // same mutex through accepted work, so this is a quiescent registry
+    // transition. It is not lease release, process retirement or deletion.
+    SyncLeaseV1 unregister_guarded_supervision_v1(const SyncKey& key) {
+        if(!guarded_mode_v1_)throw std::logic_error("guarded directory disabled");
+        validate(key);
+        std::unique_lock<std::mutex> lock(supervisor_mu_v1_);
+        wait_supervisor_quiescent_v1(lock);
+        auto it=supervised_v1_.find(identity(key));
+        if(supervisor_stop_v1_||it==supervised_v1_.end())
+            throw std::logic_error("actor not supervised");
+        if(it->second.fault)
+            throw std::logic_error("faulted actor requires retirement reconciliation");
+        validate(it->second.receipt.key);
+        (void)store_.pending_leased_mail_v1(SyncLeaseUseV1{it->second.receipt,unix_ms()});
+        auto receipt=it->second.receipt;
+        supervised_v1_.erase(it);
+        return receipt;
+    }
+private:
+    SyncAdmission supervised_admit_locked_v1(SupervisedActorV1& actor,std::string request,
+                                             std::int64_t op,std::int64_t delta) {
+        if(supervisor_stop_v1_||actor.fault)throw std::logic_error("guarded supervisor unavailable");
+        return admit_guarded_v1(actor.receipt,std::move(request),op,delta).get();
+    }
+public:
+    SyncAdmission supervised_admit_v1(const SyncKey& key,std::string request,std::int64_t op,std::int64_t delta) {
+        validate(key);
+        std::unique_lock<std::mutex> lock(supervisor_mu_v1_);
+        wait_supervisor_quiescent_v1(lock);
+        auto it=supervised_v1_.find(identity(key));
+        if(it==supervised_v1_.end())throw std::logic_error("actor not supervised");
+        return supervised_admit_locked_v1(it->second,std::move(request),op,delta);
+    }
+    // Legacy one-actor convenience API is deliberately ambiguous with >1.
+    SyncAdmission supervised_admit_v1(std::string request,std::int64_t op,std::int64_t delta) {
+        std::unique_lock<std::mutex> lock(supervisor_mu_v1_);
+        wait_supervisor_quiescent_v1(lock);
+        if(supervised_v1_.size()!=1)throw std::logic_error("single supervised actor required");
+        return supervised_admit_locked_v1(supervised_v1_.begin()->second,std::move(request),op,delta);
+    }
+    std::exception_ptr guarded_supervisor_fault_v1(const SyncKey& key) {
+        validate(key);
+        std::lock_guard<std::mutex> lock(supervisor_mu_v1_);
+        auto it=supervised_v1_.find(identity(key));
+        if(it==supervised_v1_.end())throw std::logic_error("actor not supervised");
+        return it->second.fault;
+    }
+    std::exception_ptr guarded_supervisor_fault_v1() {
+        std::lock_guard<std::mutex> lock(supervisor_mu_v1_);
+        if(supervised_v1_.size()!=1)throw std::logic_error("single supervised actor required");
+        return supervised_v1_.begin()->second.fault;
     }
     std::future<Reply> send(SyncKey k,std::string request,std::int64_t op,std::int64_t delta) {
         if(request.compare(0,11,"@principal:")==0)
@@ -683,7 +904,7 @@ public:
         };
         authorize_request();check_policy();
         const auto id=identity(k);
-        return submit(id,[this,id,k=std::move(k),request=std::move(request),op,delta,
+        return submit(id,[this,id,k=std::move(k),request=std::move(request),op,
                           principal=std::move(principal),authorize_request=std::move(authorize_request),command]{
             auto authorized=[&]{
                 validate(k);authorize_request();

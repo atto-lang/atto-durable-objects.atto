@@ -92,6 +92,53 @@ int main(int argc,char** argv) {
         assert(directory.admit(a,"after",1,2).get().receipt->reply=="2");
     }
     assert(::waitpid(-1,&status,WNOHANG)==-1 && errno==ECHILD);
+    // Real compiled Wasm execution through the guarded directory. Seed a
+    // prior controller attempt without claiming it ran guest code, then
+    // recover it once and execute both queued commands in a real worker.
+    {
+        const auto guarded_db=std::string(tmp)+"/compiled-guarded-mail.db";
+        const std::string manifest="compiled-guarded-counter-v1";
+        const SyncKey key{"tenant","counters","Counter","guarded"};
+        using Kind=CounterTurn::GuardedStepKindV1;
+        {
+            SqliteActorSync store(guarded_db,{},true);
+            store.bind_deployment(manifest);
+            auto lease=store.claim_leased_v1(key,"old",1,10);
+            SyncLeaseUseV1 use{lease,2};
+            assert(store.admit_mail(key,lease.epoch,"first","1:2",CounterTurn::schema,"",&use).sequence>0);
+            auto pending=store.pending_leased_mail_v1(use);assert(pending);
+            (void)store.begin_mail(*pending,lease.epoch,2,&use);
+        }
+        int launches=0;
+        CounterDirectory directory(guarded_db,CounterDirectory::KeyedGuest(
+            [&](const SyncKey& k,auto n,auto op,auto d){
+                assert(k.object_id==key.object_id);
+                assert(CounterDirectory::current_guest_guard_fd()>=0);
+                assert(CounterDirectory::current_guest_deployment_matches(manifest));
+                ++launches;return runner(n,op,d);
+            }),auth,16,4,1,0ms,0ms,0ms,manifest,false,{},false,{},true);
+        auto old=directory.claim_guarded_v1(key,"new",10000).get();
+        assert(directory.admit_guarded_v1(old,"second",1,3).get().sequence>0);
+        auto recovery=directory.tick_guarded_v1(old,60000,20000).get();
+        assert(recovery.renewed&&recovery.step&&!recovery.unresolved&&
+               recovery.step->kind==Kind::retry_scheduled&&launches==0);
+        bool stale=false;
+        try {(void)directory.tick_guarded_v1(old,60000,20000).get();}
+        catch(const std::logic_error&){stale=true;}
+        assert(stale&&launches==0);
+        std::this_thread::sleep_for(150ms);
+        auto one=directory.tick_guarded_v1(recovery.lease,60000,20000).get();
+        assert(one.step&&!one.unresolved&&one.step->kind==Kind::committed&&
+               one.step->receipt&&one.step->receipt->reply=="2"&&launches==1);
+        auto two=directory.tick_guarded_v1(one.lease,60000,20000).get();
+        assert(two.step&&!two.unresolved&&two.step->kind==Kind::committed&&
+               two.step->receipt&&two.step->receipt->reply=="5"&&launches==2);
+        auto idle=directory.tick_guarded_v1(two.lease,60000,20000).get();
+        assert(idle.step&&!idle.unresolved&&idle.step->kind==Kind::idle&&launches==2);
+        SqliteActorSync observer(guarded_db);
+        assert(observer.snapshot(key).revision==2&&observer.snapshot(key).bytes=="5");
+        assert(::waitpid(-1,&status,WNOHANG)==-1&&errno==ECHILD);
+    }
     // Genuine compiled alarm failure: the guest loops on n=11,d=1.
     // No host callback substitutes a different operation. Both Node
     // deadline and wasmi fuel paths must exhaust exactly three attempts.
