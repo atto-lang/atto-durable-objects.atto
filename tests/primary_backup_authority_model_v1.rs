@@ -314,4 +314,41 @@ fn main() {
     }
     assert!(witnesses.iter().all(|n|*n>0));
     println!("PASS bounded supervisor lifecycle: {} states, {} transitions; 3 weakened guard witnesses {:?}",seen.len(),edges,witnesses);
+    // Three registered actor slots, a rotating cursor, and a single global
+    // outstanding synchronous tick. Fault masks never shrink in this model.
+    #[derive(Clone,Copy,Debug,Eq,PartialEq,Hash)]
+    struct MultiPoll { cursor:u8, fault:u8, running:Option<u8>, stop:bool }
+    let init=MultiPoll{cursor:0,fault:0,running:None,stop:false};
+    let mut seen=HashSet::from([init]);let mut todo=VecDeque::from([init]);
+    let mut edges=0u64;let mut isolated=0u64;
+    while let Some(s)=todo.pop_front(){
+        for action in 0..4 {
+            let mut n=s;
+            match action {
+                0 if !s.stop&&s.running.is_none()=> {
+                    n.cursor=(s.cursor+1)%3;
+                    if s.fault&(1<<s.cursor)==0 {n.running=Some(s.cursor);}
+                }
+                1 if s.running.is_some()=>n.running=None,
+                2 if s.running.is_some()=>{n.fault|=1<<s.running.unwrap();n.running=None;},
+                3=>n.stop=true,
+                _=>{}
+            }
+            assert_eq!(s.fault&n.fault,s.fault);
+            if action==0 && s.running.is_none() && !s.stop {
+                assert_eq!(n.cursor,(s.cursor+1)%3);
+                if let Some(i)=n.running {
+                    assert_eq!(i,s.cursor);assert_eq!(s.fault&(1<<i),0);
+                    if s.fault!=0 {isolated+=1;}
+                }
+            }
+            if action==2 && s.running.is_some() {
+                assert_eq!(n.fault,s.fault|(1<<s.running.unwrap()));
+            }
+            if s.stop {assert!(n.stop);if s.running.is_none(){assert!(n.running.is_none());}}
+            edges+=1;if seen.insert(n){todo.push_back(n);}
+        }
+    }
+    assert!(isolated>0);
+    println!("PASS bounded multi-actor supervision: {} states, {} transitions; {} healthy-after-peer-fault witnesses",seen.len(),edges,isolated);
 }
