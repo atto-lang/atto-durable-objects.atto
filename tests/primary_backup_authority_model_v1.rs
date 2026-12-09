@@ -101,4 +101,45 @@ fn main() {
     }}}
     assert!(witnesses.iter().all(|n| *n>0));
     println!("PASS bounded mailbox publication: {} cases; 4 weakened guards distinguished; witnesses {:?}",mail_cases,witnesses);
+    // A shared open-file-description lock remains held while either the
+    // controller or its cooperating worker holds a descriptor. Model only
+    // the retirement prerequisite, not POSIX or implementation refinement.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+    struct Guard { controller: bool, worker: bool, epoch: u8, attempt: u8 }
+    let initial = Guard { controller:false,worker:false,epoch:0,attempt:0 };
+    let mut states = HashSet::from([initial]);
+    let mut todo = VecDeque::from([initial]);
+    let mut transitions = 0u64;
+    let mut witnesses = [0u64;2];
+    while let Some(s) = todo.pop_front() {
+        for action in 0..6 {
+            let mut n = s;
+            match action {
+                // New controller acquisition, independent of time.
+                0 if !s.controller && !s.worker => n.controller=true,
+                // Logical lease acquisition after modeled expiration.
+                1 if s.epoch<3 => n.epoch+=1,
+                // One cooperative worker holds its own guard descriptor.
+                2 if s.controller && !s.worker && s.epoch>0 && s.attempt==0 => {
+                    n.worker=true;n.attempt=s.epoch;
+                }
+                3 if s.controller => n.controller=false,
+                4 if s.worker => n.worker=false,
+                // Proposed guarded recovery only; not implemented in SQL.
+                5 if s.controller && !s.worker && s.attempt>0 && s.attempt<s.epoch => n.attempt=0,
+                _ => {}
+            }
+            if action==0 && !s.controller && n.controller { assert!(!s.worker); }
+            if action==1 { assert_eq!(n.worker,s.worker);assert_eq!(n.attempt,s.attempt); }
+            if action==5 && n.attempt!=s.attempt {
+                assert!(s.controller && !s.worker && s.attempt>0 && s.attempt<s.epoch);
+            }
+            if action==0 && !s.controller && s.worker { witnesses[0]+=1; }
+            if action==5 && s.worker && s.attempt>0 && s.attempt<s.epoch { witnesses[1]+=1; }
+            transitions+=1;
+            if states.insert(n) { todo.push_back(n); }
+        }
+    }
+    assert!(witnesses.iter().all(|n|*n>0));
+    println!("PASS bounded cooperative retirement: {} states, {} transitions; 2 weakened guards distinguished; witnesses {:?}",states.len(),transitions,witnesses);
 }
