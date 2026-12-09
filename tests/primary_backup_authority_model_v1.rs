@@ -176,4 +176,18 @@ fn main() {
     }}
     assert!(recovery_mutants.iter().all(|n|*n>0));
     println!("PASS bounded generation-bound recovery: {} cases; 5 weakened guards distinguished; witnesses {:?}",recovery_cases,recovery_mutants);
+    // Trusted-clock sampling is required both before and after guest entry.
+    let mut turn_cases=0u64;
+    let mut stale_clock_witnesses=0u64;
+    for deadline in 1..=6u8 { for before in 0..=6u8 {
+        for after in before..=6u8 { for exact in [false,true] {
+            let dispatch=exact && before<deadline;
+            let publish=dispatch && after<deadline;
+            if publish { assert!(exact && before<=after && after<deadline); }
+            if dispatch && !publish { stale_clock_witnesses+=1; }
+            turn_cases+=1;
+        }}
+    }}
+    assert!(stale_clock_witnesses>0);
+    println!("PASS bounded guarded turn timing: {} cases; stale-clock mutant witnesses {}",turn_cases,stale_clock_witnesses);
 }
