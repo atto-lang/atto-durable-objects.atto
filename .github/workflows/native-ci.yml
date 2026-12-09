@@ -12,6 +12,26 @@ on:
 permissions:
   contents: read
 jobs:
+  primary-backup-authority-model:
+    name: Bounded Rust authority model
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Verify exact model source and execute finite state exploration
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          bash scripts/verify_ci_checkout_head.sh
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          test "$(git hash-object --no-filters tests/primary_backup_authority_model_v1.rs)" = "$(git rev-parse HEAD:tests/primary_backup_authority_model_v1.rs)"
+          rustc --version
+          rustc --edition=2021 -D warnings -C overflow-checks=yes tests/primary_backup_authority_model_v1.rs -o "$RUNNER_TEMP/authority-model"
+          timeout 60 "$RUNNER_TEMP/authority-model"
   cmake-integrated:
     name: CMake integrated ${{ matrix.build_type }}
     runs-on: ubuntu-24.04
