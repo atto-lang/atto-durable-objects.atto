@@ -557,5 +557,35 @@ int main(){
   assert(observer.snapshot(mb).bytes=="7"&&a_calls==1&&b_calls==2);
  }
  {SqliteActorSync s(multi_db,{},true);assert(s.snapshot(ma).revision==0&&s.snapshot(mb).revision==2);}
+ // Renewal-only maintenance must not touch persisted attempts, invoke a
+ // guest, or reuse old receipts. Sample synthetic trusted time exactly.
+ const auto maintenance_db=std::string(dir)+"/guarded-maintenance.sqlite";
+ const SyncKey ka{"tenant","ns","Counter","maint-a"},kb{"tenant","ns","Counter","maint-b"},kc{"tenant","ns","Counter","maint-c"};
+ {
+  SqliteActorSync s(maintenance_db,{},true);
+  auto a=s.claim_leased_v1(ka,"A",1,10);
+  auto b=s.claim_leased_v1(kb,"B",1,12);
+  auto c=s.claim_leased_v1(kc,"C",1,5);
+  SyncLeaseUseV1 use{a,2};
+  assert(s.admit_mail(ka,a.epoch,"work","1:2",CounterTurn::schema,"",&use).sequence>0);
+  auto m=s.pending_leased_mail_v1(use);assert(m);
+  auto attempt=s.begin_mail(*m,a.epoch,2,&use);
+  std::int64_t now=6;auto clock=[&]{return now;};
+  auto ra=CounterTurn::maintain_guarded_lease_v1(s,a,20,5,clock);
+  assert(ra.renewed&&ra.lease.deadline==26);
+  auto rb=CounterTurn::maintain_guarded_lease_v1(s,b,20,5,clock);
+  assert(!rb.renewed&&rb.lease.deadline==13);
+  denied([&]{(void)CounterTurn::maintain_guarded_lease_v1(s,c,20,5,clock);});
+  denied([&]{(void)CounterTurn::maintain_guarded_lease_v1(s,a,20,5,clock);});
+  auto still=s.pending_leased_mail_v1(SyncLeaseUseV1{ra.lease,now});
+  assert(still&&still->sequence==attempt.sequence&&still->attempt_epoch==attempt.attempt_epoch&&still->failures==0);
+  assert(s.snapshot(ka).revision==0&&s.snapshot(kb).revision==0&&s.snapshot(kc).revision==0);
+  now=8;
+  auto rb2=CounterTurn::maintain_guarded_lease_v1(s,rb.lease,20,5,clock);
+  assert(rb2.renewed&&rb2.lease.deadline==28);
+  assert(!s.pending_leased_mail_v1(SyncLeaseUseV1{rb2.lease,now}));
+  denied([&]{(void)s.pending_leased_mail_v1(SyncLeaseUseV1{b,now});});
+  assert(s.snapshot(ka).revision==0&&s.snapshot(kb).revision==0);
+ }
  std::filesystem::remove_all(dir);
 }
