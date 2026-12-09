@@ -522,5 +522,40 @@ int main(){
  }
  // Destruction joins the poller before releasing the controller lock.
  {SqliteActorSync s(supervised_db,{},true);assert(s.snapshot(dk).revision==1&&s.snapshot(dk).bytes=="2");}
+ // One bounded poller rotates between registered actors. Unknown outcome
+ // for A must not stop B or permit another launch for A.
+ const auto multi_db=std::string(dir)+"/guarded-supervised-multi.sqlite";
+ const SyncKey ma{"tenant","ns","Counter","multi-a"},mb{"tenant","ns","Counter","multi-b"};
+ std::atomic<int> a_calls{0},b_calls{0};
+ {
+  auto run=CounterDirectory::KeyedGuest([&](const SyncKey& k,auto n,auto op,auto d)->std::int64_t{
+   assert(op==1);
+   if(k.object_id==ma.object_id){++a_calls;throw std::runtime_error("unknown A result");}
+   assert(k.object_id==mb.object_id);++b_calls;return n+d;
+  });
+  CounterDirectory directory(multi_db,run,allow,16,2,1,{}, {}, {},manifest,false,{},false,{},true);
+  auto a=directory.claim_guarded_v1(ma,"A",10000).get();
+  auto b=directory.claim_guarded_v1(mb,"B",10000).get();
+  directory.start_guarded_supervision_v1(a,std::chrono::milliseconds(10),60000,20000);
+  directory.register_guarded_supervision_v1(b);
+  denied([&]{directory.register_guarded_supervision_v1(b);});
+  denied([&]{(void)directory.supervised_admit_v1("ambiguous",1,1);});
+  assert(directory.supervised_admit_v1(ma,"a-first",1,2).sequence>0);
+  assert(directory.supervised_admit_v1(mb,"b-first",1,3).sequence>0);
+  SqliteActorSync observer(multi_db);
+  const auto limit=CounterDirectory::Clock::now()+std::chrono::seconds(5);
+  while((!directory.guarded_supervisor_fault_v1(ma)||observer.snapshot(mb).revision!=1)&&
+        CounterDirectory::Clock::now()<limit)
+   std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  assert(directory.guarded_supervisor_fault_v1(ma)&&!directory.guarded_supervisor_fault_v1(mb));
+  assert(observer.snapshot(ma).revision==0&&observer.snapshot(mb).bytes=="3");
+  denied([&]{(void)directory.supervised_admit_v1(ma,"denied",1,1);});
+  assert(directory.supervised_admit_v1(mb,"b-next",1,4).sequence>0);
+  const auto second_limit=CounterDirectory::Clock::now()+std::chrono::seconds(5);
+  while(observer.snapshot(mb).revision!=2&&CounterDirectory::Clock::now()<second_limit)
+   std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  assert(observer.snapshot(mb).bytes=="7"&&a_calls==1&&b_calls==2);
+ }
+ {SqliteActorSync s(multi_db,{},true);assert(s.snapshot(ma).revision==0&&s.snapshot(mb).revision==2);}
  std::filesystem::remove_all(dir);
 }
