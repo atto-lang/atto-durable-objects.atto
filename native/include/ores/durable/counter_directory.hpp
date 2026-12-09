@@ -113,24 +113,35 @@ private:
     bool alarm_stop_=false;
     std::exception_ptr alarm_fault_;
     std::thread alarm_worker_;
-    // One explicitly registered guarded actor per directory in v1. Keep
-    // receipt ownership and admission serialized with the polling thread.
+    // Bounded registry; one poller, one outstanding tick globally.
+    // Faulted entries remain registered and consume their slot.
+    struct SupervisedActorV1 {
+        SyncLeaseV1 receipt;
+        std::exception_ptr fault;
+    };
     std::mutex supervisor_mu_v1_;
     std::condition_variable supervisor_wake_v1_;
-    std::optional<SyncLeaseV1> supervisor_receipt_v1_;
-    std::exception_ptr supervisor_fault_v1_;
+    std::map<Key,SupervisedActorV1> supervised_v1_;
+    std::optional<Key> supervisor_cursor_v1_;
     bool supervisor_stop_v1_=false;
     std::thread supervisor_worker_v1_;
     void supervisor_loop_v1(std::chrono::milliseconds interval,std::int64_t duration,std::int64_t margin) {
         std::unique_lock<std::mutex> lock(supervisor_mu_v1_);
-        while(!supervisor_stop_v1_ && !supervisor_fault_v1_) {
-            try {
-                auto result=tick_guarded_v1(*supervisor_receipt_v1_,duration,margin).get();
-                supervisor_receipt_v1_=std::move(result.lease);
-                if(result.unresolved)supervisor_fault_v1_=result.unresolved;
-                else if(!result.step)throw std::logic_error("supervisor tick returned no outcome");
-            } catch(...) {supervisor_fault_v1_=std::current_exception();}
-            if(supervisor_fault_v1_)break;
+        while(!supervisor_stop_v1_) {
+            auto it=supervisor_cursor_v1_?supervised_v1_.upper_bound(*supervisor_cursor_v1_):supervised_v1_.begin();
+            if(it==supervised_v1_.end())it=supervised_v1_.begin();
+            if(it!=supervised_v1_.end()) {
+                supervisor_cursor_v1_=it->first;
+                auto& actor=it->second;
+                if(!actor.fault) {
+                    try {
+                        auto result=tick_guarded_v1(actor.receipt,duration,margin).get();
+                        actor.receipt=std::move(result.lease);
+                        if(result.unresolved)actor.fault=result.unresolved;
+                        else if(!result.step)throw std::logic_error("supervisor tick returned no outcome");
+                    } catch(...) {actor.fault=std::current_exception();}
+                }
+            }
             supervisor_wake_v1_.wait_for(lock,interval,[this]{return supervisor_stop_v1_;});
         }
     }
@@ -671,10 +682,8 @@ public:
             return result;
         });
     }
-    // Trusted host opts one actor into bounded background polling. Once
-    // registered, use supervised_admit_v1 for this actor; do not mix raw
-    // claim/renew/pump calls with supervisor-owned receipt management.
-    // The directory and synchronous runner must outlive each accepted turn.
+    // Trusted host starts one bounded polling service with a common policy.
+    // Use keyed supervised admission after registration, not raw lease controls.
     void start_guarded_supervision_v1(SyncLeaseV1 receipt,std::chrono::milliseconds interval,
                                       std::int64_t duration,std::int64_t margin) {
         if(!guarded_mode_v1_)throw std::logic_error("guarded directory disabled");
@@ -683,25 +692,61 @@ public:
            interval.count()<=0||interval.count()>1000||interval.count()>=margin)
             throw std::invalid_argument("invalid supervisor interval or renewal policy");
         std::lock_guard<std::mutex> lock(supervisor_mu_v1_);
-        if(supervisor_receipt_v1_||supervisor_stop_v1_)
+        if(!supervised_v1_.empty()||supervisor_stop_v1_)
             throw std::logic_error("guarded supervisor already registered or stopped");
-        supervisor_receipt_v1_=std::move(receipt);
+        const auto id=identity(receipt.key);
+        supervised_v1_.emplace(id,SupervisedActorV1{std::move(receipt),nullptr});
         try {
             supervisor_worker_v1_=std::thread([this,interval,duration,margin]{
                 supervisor_loop_v1(interval,duration,margin);
             });
-        } catch(...) {supervisor_receipt_v1_.reset();throw;}
+        } catch(...) {supervised_v1_.clear();throw;}
     }
+    void register_guarded_supervision_v1(SyncLeaseV1 receipt) {
+        if(!guarded_mode_v1_)throw std::logic_error("guarded directory disabled");
+        validate(receipt.key);
+        const auto id=identity(receipt.key);
+        std::lock_guard<std::mutex> lock(supervisor_mu_v1_);
+        if(!supervisor_worker_v1_.joinable()||supervisor_stop_v1_)
+            throw std::logic_error("guarded supervisor unavailable");
+        if(supervised_v1_.count(id))throw std::logic_error("actor already supervised");
+        if(supervised_v1_.size()>=std::min<std::size_t>(active_limit_,64))
+            throw std::length_error("guarded supervisor registry full");
+        // Check the exact current lease before accepting a registry slot.
+        (void)store_.pending_leased_mail_v1(SyncLeaseUseV1{receipt,unix_ms()});
+        supervised_v1_.emplace(id,SupervisedActorV1{std::move(receipt),nullptr});
+    }
+private:
+    SyncAdmission supervised_admit_locked_v1(SupervisedActorV1& actor,std::string request,
+                                             std::int64_t op,std::int64_t delta) {
+        if(supervisor_stop_v1_||actor.fault)throw std::logic_error("guarded supervisor unavailable");
+        return admit_guarded_v1(actor.receipt,std::move(request),op,delta).get();
+    }
+public:
+    SyncAdmission supervised_admit_v1(const SyncKey& key,std::string request,std::int64_t op,std::int64_t delta) {
+        validate(key);
+        std::lock_guard<std::mutex> lock(supervisor_mu_v1_);
+        auto it=supervised_v1_.find(identity(key));
+        if(it==supervised_v1_.end())throw std::logic_error("actor not supervised");
+        return supervised_admit_locked_v1(it->second,std::move(request),op,delta);
+    }
+    // Legacy one-actor convenience API is deliberately ambiguous with >1.
     SyncAdmission supervised_admit_v1(std::string request,std::int64_t op,std::int64_t delta) {
         std::lock_guard<std::mutex> lock(supervisor_mu_v1_);
-        if(!supervisor_receipt_v1_||supervisor_stop_v1_||supervisor_fault_v1_)
-            throw std::logic_error("guarded supervisor unavailable");
-        return admit_guarded_v1(*supervisor_receipt_v1_,std::move(request),op,delta).get();
+        if(supervised_v1_.size()!=1)throw std::logic_error("single supervised actor required");
+        return supervised_admit_locked_v1(supervised_v1_.begin()->second,std::move(request),op,delta);
     }
-    // Trusted diagnostics only, may wait for the current bounded turn.
+    std::exception_ptr guarded_supervisor_fault_v1(const SyncKey& key) {
+        validate(key);
+        std::lock_guard<std::mutex> lock(supervisor_mu_v1_);
+        auto it=supervised_v1_.find(identity(key));
+        if(it==supervised_v1_.end())throw std::logic_error("actor not supervised");
+        return it->second.fault;
+    }
     std::exception_ptr guarded_supervisor_fault_v1() {
         std::lock_guard<std::mutex> lock(supervisor_mu_v1_);
-        return supervisor_fault_v1_;
+        if(supervised_v1_.size()!=1)throw std::logic_error("single supervised actor required");
+        return supervised_v1_.begin()->second.fault;
     }
     std::future<Reply> send(SyncKey k,std::string request,std::int64_t op,std::int64_t delta) {
         if(request.compare(0,11,"@principal:")==0)
