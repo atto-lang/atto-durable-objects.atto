@@ -49,18 +49,20 @@ public:
  PrimaryBackupTokenV1 claim(const PrimaryBackupKeyV1&k,std::string_view owner,std::int64_t now,std::int64_t lease){
   std::lock_guard<std::mutex> guard(mu_);
   key(k);label(owner);time_bounds(now,lease);observe_clock(now);Tx tx(*this);clock(now);
-  std::int64_t epoch=0,until=0;std::string old;
-  {Stmt q(db_,"SELECT epoch,owner,lease_until_ms FROM pb_actor_v1 WHERE tenant=? AND space=? AND actor_type=? AND id=?");bind(q,k);if(q.step()!=SQLITE_ROW)throw std::logic_error("unknown actor");epoch=q.num(0);old=q.str(1);until=q.num(2);}
-  if(until>now&&old!=owner)throw PrimaryBackupLeaseBusyV1();
-  if(until>now){until=now+lease;Stmt u(db_,"UPDATE pb_actor_v1 SET lease_until_ms=? WHERE tenant=? AND space=? AND actor_type=? AND id=? AND epoch=? AND owner=?");u.i64(1,until);bind(u,k,2);u.i64(6,epoch);u.text(7,owner);u.done();if(sqlite3_changes(db_)!=1)throw PrimaryBackupStaleV1();}
-  else{if(epoch==std::numeric_limits<std::int64_t>::max())throw std::overflow_error("actor epoch exhausted");++epoch;until=now+lease;Stmt u(db_,"UPDATE pb_actor_v1 SET epoch=?,owner=?,lease_until_ms=? WHERE tenant=? AND space=? AND actor_type=? AND id=?");u.i64(1,epoch);u.text(2,owner);u.i64(3,until);bind(u,k,4);u.done();if(sqlite3_changes(db_)!=1)throw PrimaryBackupStaleV1();}
+  std::int64_t epoch=0,until=0;
+  {Stmt q(db_,"SELECT epoch,lease_until_ms FROM pb_actor_v1 WHERE tenant=? AND space=? AND actor_type=? AND id=?");bind(q,k);if(q.step()!=SQLITE_ROW)throw std::logic_error("unknown actor");epoch=q.num(0);until=q.num(1);}
+  // A repeated owner label is not proof of possession of a current lease.
+  // Only renew() may extend an active lease; every new claim rotates epoch.
+  if(until>now)throw PrimaryBackupLeaseBusyV1();
+  {if(epoch==std::numeric_limits<std::int64_t>::max())throw std::overflow_error("actor epoch exhausted");++epoch;until=now+lease;Stmt u(db_,"UPDATE pb_actor_v1 SET epoch=?,owner=?,lease_until_ms=? WHERE tenant=? AND space=? AND actor_type=? AND id=?");u.i64(1,epoch);u.text(2,owner);u.i64(3,until);bind(u,k,4);u.done();if(sqlite3_changes(db_)!=1)throw PrimaryBackupStaleV1();}
   tx.commit();return {k,std::string(owner),epoch,until};
  }
  PrimaryBackupTokenV1 renew(const PrimaryBackupTokenV1&t,std::int64_t now,std::int64_t lease){
   std::lock_guard<std::mutex> guard(mu_);
   token(t);time_bounds(now,lease);observe_clock(now);Tx tx(*this);clock(now);
-  Stmt u(db_,"UPDATE pb_actor_v1 SET lease_until_ms=? WHERE tenant=? AND space=? AND actor_type=? AND id=? AND epoch=? AND owner=? AND lease_until_ms>? AND epoch>0");
-  u.i64(1,now+lease);bind(u,t.key,2);u.i64(6,t.epoch);u.text(7,t.owner);u.i64(8,now);u.done();if(sqlite3_changes(db_)!=1)throw PrimaryBackupStaleV1();
+  if(now+lease<t.lease_until_ms)throw std::invalid_argument("renewal cannot shorten a lease");
+  Stmt u(db_,"UPDATE pb_actor_v1 SET lease_until_ms=? WHERE tenant=? AND space=? AND actor_type=? AND id=? AND epoch=? AND owner=? AND lease_until_ms=? AND lease_until_ms>? AND epoch>0");
+  u.i64(1,now+lease);bind(u,t.key,2);u.i64(6,t.epoch);u.text(7,t.owner);u.i64(8,t.lease_until_ms);u.i64(9,now);u.done();if(sqlite3_changes(db_)!=1)throw PrimaryBackupStaleV1();
   tx.commit();auto r=t;r.lease_until_ms=now+lease;return r;
  }
  PrimaryBackupCommitV1 commit(const PrimaryBackupTokenV1&t,std::int64_t now,std::int64_t expected,std::string_view op,std::string_view command,std::string_view schema,std::string_view state,std::string_view event,std::string_view reply){
@@ -69,7 +71,7 @@ public:
   observe_clock(now);Tx tx(*this);clock(now);std::int64_t epoch=0,rev=0,until=0;std::string owner,current_schema;
   {Stmt q(db_,"SELECT epoch,revision,owner,lease_until_ms,schema_fp FROM pb_actor_v1 WHERE tenant=? AND space=? AND actor_type=? AND id=?");bind(q,t.key);if(q.step()!=SQLITE_ROW)throw std::logic_error("unknown actor");epoch=q.num(0);rev=q.num(1);owner=q.str(2);until=q.num(3);current_schema=q.str(4);}
   // Lease+epoch checked in same BEGIN IMMEDIATE transaction as state/receipt/outbox.
-  if(epoch!=t.epoch||owner!=t.owner||until<=now)
+  if(epoch!=t.epoch||owner!=t.owner||until!=t.lease_until_ms||until<=now)
    throw PrimaryBackupStaleV1();
   if(schema!=current_schema)throw std::logic_error("actor schema mismatch");
   {Stmt q(db_,"SELECT command,schema_fp,revision,reply FROM pb_receipt_v1 WHERE tenant=? AND space=? AND actor_type=? AND id=? AND op_id=?");bind(q,t.key);q.text(5,op);if(q.step()==SQLITE_ROW){if(q.blob(0)!=command||q.str(1)!=schema)
@@ -100,7 +102,7 @@ private:
  static void label(std::string_view s){if(s.empty()||s.size()>max_label||s.find('\0')!=std::string_view::npos)throw std::invalid_argument("invalid label");}
  static void bound(std::string_view s,std::size_t n){if(s.size()>n)throw std::length_error("payload too large");}
  static void key(const PrimaryBackupKeyV1&k){label(k.tenant);label(k.name_space);label(k.actor_type);label(k.object_id);}
- static void token(const PrimaryBackupTokenV1&t){key(t.key);label(t.owner);if(t.epoch<=0)throw std::invalid_argument("invalid token epoch");}
+ static void token(const PrimaryBackupTokenV1&t){key(t.key);label(t.owner);if(t.epoch<=0||t.lease_until_ms<=0)throw std::invalid_argument("invalid token epoch/deadline");}
  static void time_bounds(std::int64_t now,std::int64_t lease){if(now<0||lease<=0||lease>max_lease||now>std::numeric_limits<std::int64_t>::max()-lease)throw std::invalid_argument("invalid lease duration/time");}
  static void bind(Stmt&s,const PrimaryBackupKeyV1&k,int i=1){s.text(i,k.tenant);s.text(i+1,k.name_space);s.text(i+2,k.actor_type);s.text(i+3,k.object_id);}
  // Persist a trusted time observation even if the following business transaction
