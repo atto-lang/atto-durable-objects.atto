@@ -915,16 +915,18 @@ public:
 
     SyncAdmission admit_mail(const SyncKey& key,std::int64_t epoch,
                              std::string_view operation_id,std::string_view command,
-                             std::string_view schema_fp,std::string_view principal={}) {
+                             std::string_view schema_fp,std::string_view principal={},
+                             const SyncLeaseUseV1* lease_use=nullptr) {
         validate_key(key);label(operation_id);label(schema_fp);label_or_empty(principal);
         bounded(command,limits_.command_bytes);
         if(epoch<=0 || operation_id.substr(0,7)=="@alarm:")
             throw std::invalid_argument("invalid mailbox admission");
         std::lock_guard<std::mutex> lock(mu_);
+        if(lease_use)observe_lease_clock_v1(lease_use->now);
         Tx tx(*this);
         if(operation_id.substr(0,19)=="@principal:redrive:")
             throw std::invalid_argument("reserved redrive identity");
-        auto result=admit_mail_locked(key,epoch,operation_id,command,schema_fp,principal);
+        auto result=admit_mail_locked(key,epoch,operation_id,command,schema_fp,principal,lease_use);
         tx.commit();return result;
     }
 
@@ -1088,8 +1090,11 @@ public:
 
 private:
     SyncAdmission admit_mail_locked(const SyncKey& key,std::int64_t epoch,std::string_view operation_id,
-                                  std::string_view command,std::string_view schema_fp,std::string_view principal) {
-        if(snapshot_locked(key).epoch!=epoch) throw std::logic_error("stale mailbox owner");
+                                  std::string_view command,std::string_view schema_fp,std::string_view principal,
+                                  const SyncLeaseUseV1* lease_use=nullptr) {
+        require_mail_lease_v1(key,epoch,lease_use);
+        if(lease_use && (!principal.empty() || mail_alarm_effect(command)))
+            throw std::logic_error("leased principal/alarm mail not supported");
         {
             Statement mode(db_,"SELECT 1 FROM sync_principal_namespace WHERE singleton=1");
             const bool bound=mode.step()==SQLITE_ROW;
@@ -1198,6 +1203,7 @@ public:
             "LEFT JOIN sync_mail_retry r ON r.sequence=m.sequence "
             "LEFT JOIN sync_mail_attempt a ON a.sequence=m.sequence "
             "WHERE COALESCE(r.dead,0)=0 AND COALESCE(r.retry_at_ms,0)<=? "
+            "AND NOT EXISTS(SELECT 1 FROM sync_leases_v1 l WHERE l.tenant=m.tenant AND l.space=m.space AND l.actor_type=m.actor_type AND l.id=m.id) "
             "AND NOT EXISTS(SELECT 1 FROM sync_inbox AS p LEFT JOIN sync_mail_retry pr ON pr.sequence=p.sequence "
             "WHERE p.tenant=m.tenant AND p.space=m.space AND p.actor_type=m.actor_type AND p.id=m.id "
             "AND p.sequence<m.sequence AND COALESCE(pr.dead,0)=0) ORDER BY m.sequence LIMIT ?");
@@ -1227,6 +1233,7 @@ public:
             "FROM sync_inbox m LEFT JOIN sync_mail_retry r ON r.sequence=m.sequence "
             "LEFT JOIN sync_mail_attempt a ON a.sequence=m.sequence "
             "WHERE COALESCE(r.dead,0)=0 AND COALESCE(r.retry_at_ms,0)<=? "
+            "AND NOT EXISTS(SELECT 1 FROM sync_leases_v1 l WHERE l.tenant=m.tenant AND l.space=m.space AND l.actor_type=m.actor_type AND l.id=m.id) "
             "AND NOT EXISTS(SELECT 1 FROM sync_inbox p LEFT JOIN sync_mail_retry pr ON pr.sequence=p.sequence "
             "WHERE p.tenant=m.tenant AND p.space=m.space AND p.actor_type=m.actor_type AND p.id=m.id "
             "AND p.sequence<m.sequence AND COALESCE(pr.dead,0)=0)) "
@@ -1243,11 +1250,36 @@ public:
         return result;
     }
 
-    bool mail_pending(const SyncMail& mail,std::int64_t epoch) {
+    // Scoped discovery for leased actors. This is a hint, never a dispatch grant.
+    std::optional<SyncMail> pending_leased_mail_v1(const SyncLeaseUseV1& use) {
+        validate_key(use.receipt.key);
+        std::lock_guard<std::mutex> lock(mu_);
+        observe_lease_clock_v1(use.now);
+        Tx tx(*this);
+        require_mail_lease_v1(use.receipt.key,use.receipt.epoch,&use);
+        std::optional<SyncMail> result;
+        {
+            Statement read(db_,"SELECT m.sequence,m.op_id,m.command,m.schema_fp,"
+                "COALESCE(r.failures,0),COALESCE(r.retry_at_ms,0),COALESCE(a.epoch,0) FROM sync_inbox m "
+                "LEFT JOIN sync_mail_retry r ON r.sequence=m.sequence LEFT JOIN sync_mail_attempt a ON a.sequence=m.sequence "
+                "WHERE m.tenant=? AND m.space=? AND m.actor_type=? AND m.id=? AND COALESCE(r.dead,0)=0 ORDER BY m.sequence LIMIT 1");
+            bind_key(read,use.receipt.key);
+            if(read.step()==SQLITE_ROW && read.number(5)<=use.now) {
+                SyncMail m{use.receipt.key,read.number(0),read.str(1),read.blob(2),read.str(3),read.number(4),read.number(5),read.number(6)};
+                label(m.operation_id);label(m.schema);bounded(m.command,limits_.command_bytes);
+                m.principal=mail_principal_locked(m.sequence).first;
+                if(!m.principal.empty() || mail_alarm_effect(m.command))throw std::logic_error("unsupported leased mail profile");
+                result=std::move(m);
+            }
+        }
+        tx.commit();return result;
+    }
+    bool mail_pending(const SyncMail& mail,std::int64_t epoch,const SyncLeaseUseV1* lease_use=nullptr) {
         validate_key(mail.key);
         std::lock_guard<std::mutex> lock(mu_);
-        Tx tx(*this,false);
-        if(snapshot_locked(mail.key).epoch!=epoch) throw std::logic_error("stale mailbox owner");
+        if(lease_use)observe_lease_clock_v1(lease_use->now);
+        Tx tx(*this,lease_use!=nullptr);
+        require_mail_lease_v1(mail.key,epoch,lease_use);
         const bool pending=mail_matches_locked(mail);
         tx.commit();return pending;
     }
@@ -1256,14 +1288,16 @@ public:
     // must hold the exclusive turn and establish physical retirement before
     // recovery of an older epoch. Marker and failure/commit are atomic with
     // their respective transactions; a crash before launch can spend budget.
-    SyncMail begin_mail(const SyncMail& mail,std::int64_t epoch,std::int64_t now_ms) {
+    SyncMail begin_mail(const SyncMail& mail,std::int64_t epoch,std::int64_t now_ms,
+                        const SyncLeaseUseV1* lease_use=nullptr) {
         validate_key(mail.key);
         if(epoch<=0 || mail.attempt_epoch!=0 || now_ms<0 || now_ms<mail.retry_at_ms)
             throw std::invalid_argument("invalid mailbox attempt");
         std::lock_guard<std::mutex> lock(mu_);
+        if(lease_use){if(lease_use->now!=now_ms)throw std::invalid_argument("mail clock mismatch");observe_lease_clock_v1(now_ms);}
         Tx tx(*this);
-        if(snapshot_locked(mail.key).epoch!=epoch || !mail_matches_locked(mail))
-            throw std::logic_error("stale mailbox attempt");
+        require_mail_lease_v1(mail.key,epoch,lease_use);
+        if(!mail_matches_locked(mail))throw std::logic_error("stale mailbox attempt");
         std::int64_t version=0;
         if(transactional_policy_locked()) {
             const auto grant=policy_locked(mail.key,mail.principal,policy_op(mail.command));
@@ -1288,15 +1322,18 @@ public:
     // Exact head/attempt CAS prevents stale retry tokens from consuming budget.
     // Fixed policy v1: two retries, 100ms then 200ms; third failure is terminal.
     // No state, success receipt or outbox mutation in this transaction.
-    bool fail_mail(const SyncMail& mail,std::int64_t epoch,std::int64_t now_ms) {
+    bool fail_mail(const SyncMail& mail,std::int64_t epoch,std::int64_t now_ms,
+                   const SyncLeaseUseV1* lease_use=nullptr) {
         validate_key(mail.key);
         if(epoch<=0 || now_ms<0 || mail.failures<0 || mail.failures>=3 ||
            now_ms<mail.retry_at_ms || mail.attempt_epoch<0 || mail.attempt_epoch>epoch ||
            now_ms>std::numeric_limits<std::int64_t>::max()-200)
             throw std::invalid_argument("invalid mail failure envelope");
         std::lock_guard<std::mutex> lock(mu_);
+        if(lease_use){if(lease_use->now!=now_ms)throw std::invalid_argument("mail clock mismatch");observe_lease_clock_v1(now_ms);}
         Tx tx(*this);
-        if(snapshot_locked(mail.key).epoch!=epoch) throw std::logic_error("stale mailbox owner");
+        require_mail_lease_v1(mail.key,epoch,lease_use);
+        if(lease_use && mail.attempt_epoch!=epoch)throw std::logic_error("leased failure requires current attempt; prior attempt recovery not supported");
         if(!mail_matches_locked(mail)) throw std::logic_error("stale mailbox failure token");
         const auto failures=mail.failures+1;
         const bool dead=failures==3;
@@ -1396,7 +1433,12 @@ public:
         Tx tx(*this);
         const auto old = snapshot_locked(key,lease_use!=nullptr);
         require_lease_v1(key,old.epoch,lease_use);
-        if(lease_use && (mail||alarm||change))throw std::logic_error("leased mailbox/alarm integration not supported");
+        if(lease_use && (alarm||change||effect))throw std::logic_error("leased alarm integration not supported");
+        if(lease_use && mail){
+            if(!mail->principal.empty() || mail->attempt_epoch!=epoch || now_ms!=lease_use->now)
+                throw std::logic_error("leased mail completion requires current attempt and clock");
+            require_mail_lease_v1(key,epoch,lease_use);
+        }
         if (old.epoch != epoch) throw std::logic_error("stale writer epoch");
         require_snapshot_identity(old,expected_snapshot);
         {
@@ -2027,6 +2069,12 @@ private:
            r.key.actor_type!=key.actor_type||r.key.object_id!=key.object_id||
            r.owner!=row->first||r.epoch!=epoch||r.deadline!=row->second||use->now>=r.deadline)
             throw std::logic_error("stale lease receipt");
+    }
+    void require_mail_lease_v1(const SyncKey& key,std::int64_t epoch,const SyncLeaseUseV1* use) {
+        const auto s=snapshot_locked(key,use!=nullptr);
+        require_lease_v1(key,s.epoch,use);
+        if(s.epoch!=epoch)throw std::logic_error("stale mailbox owner");
+        if(use && transactional_policy_locked())throw std::logic_error("leased principal policy mail not supported");
     }
     SyncSnapshot snapshot_locked(const SyncKey& key,bool allow_leased=false) {
         if(!allow_leased && lease_row_v1(key))throw std::logic_error("leased profile requires current receipt");
