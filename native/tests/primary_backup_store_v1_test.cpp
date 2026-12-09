@@ -1,5 +1,6 @@
 #include "ores/durable/primary_backup_store_v1.hpp"
 #include "ores/durable/actor_sync.hpp"
+#include "ores/durable/controller_lock_v1.hpp"
 #include <cassert>
 #include <csignal>
 #include <cerrno>
@@ -203,6 +204,58 @@ int main(){
   assert(a.snapshot(mk).revision==1&&a.snapshot(mk).bytes=="1");
   auto receipt=a.lookup_receipt(mk,successor.epoch,"mail1","inc","v1",nullptr,nullptr,&use);
   assert(receipt&&receipt->reply=="one");
+ }
+ // The same local controller guard used by CounterDirectory remains held
+ // by a cooperating worker after the controller closes its own descriptor.
+ // Logical lease expiry is independent of physical worker retirement.
+ const std::string guard_db=std::string(dir)+"/retirement.sqlite";
+ const SyncKey gk{"tenant","ns","Counter","guarded"};
+ int ready[2],release[2];assert(pipe(ready)==0);assert(pipe(release)==0);
+ pid_t worker=-1;
+ {
+  ControllerLockV1 controller(guard_db);
+  {
+   SqliteActorSync a(controller.path());
+   auto first=a.claim_leased_v1(gk,"old",1,10);
+   SyncLeaseUseV1 use{first,2};
+   assert(a.admit_mail(gk,first.epoch,"work","inc","v1","",&use).sequence>0);
+   auto pending=a.pending_leased_mail_v1(use);assert(pending);
+   assert(a.begin_mail(*pending,first.epoch,2,&use).attempt_epoch==1);
+  }
+  // No SQLite connection is inherited by the child. Only the trusted
+  // controller's locked open file description is retained across fork.
+  worker=fork();assert(worker>=0);
+  if(worker==0){
+   close(ready[0]);close(release[1]);
+   if(fcntl(controller.fd(),F_GETFD)<0)_exit(81);
+   if(write(ready[1],"r",1)!=1)_exit(82);
+   close(ready[1]);char signal=0;ssize_t n;
+   do{n=read(release[0],&signal,1);}while(n<0&&errno==EINTR);
+   close(release[0]);_exit(n==1?0:83);
+  }
+  close(ready[1]);close(release[0]);char signal=0;
+  assert(read(ready[0],&signal,1)==1&&signal=='r');close(ready[0]);
+ }
+ // The parent controller is gone, but a second controller is excluded.
+ denied([&]{ControllerLockV1 replacement(guard_db);});
+ {
+  // Low-level trusted diagnostic demonstrates why the lease alone cannot
+  // serve as the physical retirement proof. Do not use this as a scheduler.
+  SqliteActorSync a(guard_db);
+  auto newer=a.claim_leased_v1(gk,"candidate",11,10);
+  SyncLeaseUseV1 use{newer,12};auto surviving=a.pending_leased_mail_v1(use);
+  assert(surviving&&surviving->attempt_epoch==1);
+  denied([&]{(void)a.fail_mail(*surviving,newer.epoch,12,&use);});
+  assert(a.snapshot(gk).revision==0);
+ }
+ denied([&]{ControllerLockV1 replacement(guard_db);});
+ assert(write(release[1],"x",1)==1);close(release[1]);child_exit(worker,0);
+ {
+  ControllerLockV1 replacement(guard_db);
+  SqliteActorSync a(replacement.path());
+  assert(a.snapshot(gk).epoch==2&&a.snapshot(gk).revision==0);
+  // Guard reacquisition is a cooperative retirement prerequisite, not an
+  // authorization to clear a marker created by an unguarded host API.
  }
  std::filesystem::remove_all(dir);
 }
