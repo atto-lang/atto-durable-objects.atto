@@ -190,4 +190,40 @@ fn main() {
     }}
     assert!(stale_clock_witnesses>0);
     println!("PASS bounded guarded turn timing: {} cases; stale-clock mutant witnesses {}",turn_cases,stale_clock_witnesses);
+    // A pump either recovers, dispatches, or waits, never both recovers
+    // and dispatches. Two FIFO entries, bounded retry count and clock.
+    #[derive(Clone,Copy,Debug,Eq,PartialEq,Hash)]
+    struct Pump { head:u8, attempt:u8, epoch:u8, failures:u8, due:u8, now:u8 }
+    let initial=Pump{head:0,attempt:0,epoch:1,failures:0,due:0,now:0};
+    let mut seen=HashSet::from([initial]);let mut todo=VecDeque::from([initial]);
+    let mut edges=0u64;let mut blocked=0u64;
+    while let Some(s)=todo.pop_front() {
+        for action in 0..4 {
+            let mut n=s;let mut launch=false;let mut recovery=false;
+            match action {
+                0 if s.now<5 => n.now+=1,
+                1 if s.epoch<3 => n.epoch+=1,
+                2 if s.head<2 && s.now>=s.due && s.attempt>0 && s.attempt<s.epoch => {
+                    recovery=true;n.attempt=0;n.failures+=1;
+                    if n.failures==3 {n.head+=1;n.failures=0;n.due=0;}
+                    else {n.due=s.now+1;}
+                }
+                2 if s.head<2 && s.now>=s.due && s.attempt==0 => {
+                    launch=true;n.attempt=s.epoch;
+                }
+                3 if s.head<2 && s.attempt==s.epoch => {
+                    n.head+=1;n.attempt=0;n.failures=0;n.due=0;
+                }
+                _ => {}
+            }
+            assert!(!(launch&&recovery));
+            assert!(n.head>=s.head&&n.head<=2);
+            if launch {assert_eq!(s.attempt,0);assert!(s.now>=s.due);}
+            if recovery {assert!(s.attempt>0&&s.attempt<s.epoch);assert_eq!(n.attempt,0);}
+            if action==2 && s.head<2 && s.now<s.due {assert_eq!(n,s);blocked+=1;}
+            edges+=1;if seen.insert(n){todo.push_back(n);}
+        }
+    }
+    assert!(blocked>0);
+    println!("PASS bounded guarded pump abstraction: {} states, {} transitions, {} delayed-dispatch witnesses",seen.len(),edges,blocked);
 }
