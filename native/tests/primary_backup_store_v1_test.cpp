@@ -357,5 +357,38 @@ int main(){
     [](auto n,auto op,auto d){assert(op==1);return n+d;},[&]{return use.now;});
   assert(r&&r->revision==2&&r->reply=="5"&&s.snapshot(tk).bytes=="5");
  }
+ // Bounded pump: recovery spends a single retry and never invokes guest.
+ const auto pump_db=std::string(dir)+"/guarded-pump.sqlite";
+ const SyncKey pk{"tenant","ns","Counter","pump"};
+ using Kind=CounterTurn::GuardedStepKindV1;
+ int launches=0;
+ auto guest=[&](auto n,auto op,auto d){++launches;assert(op==1);return n+d;};
+ {
+  SqliteActorSync s(pump_db,{},true);
+  auto t=s.claim_leased_v1(pk,"first",1,10);
+  std::int64_t now=2;auto clock=[&]{return now;};
+  assert(CounterTurn::pump_guarded_mail_v1(s,t,guest,clock).kind==Kind::idle);
+  SyncLeaseUseV1 use{t,now};
+  assert(s.admit_mail(pk,t.epoch,"a","1:2",CounterTurn::schema,"",&use).sequence>0);
+  assert(s.admit_mail(pk,t.epoch,"b","1:3",CounterTurn::schema,"",&use).sequence>0);
+  auto mail=s.pending_leased_mail_v1(use);assert(mail);
+  (void)s.begin_mail(*mail,t.epoch,now,&use);
+  denied([&]{(void)CounterTurn::pump_guarded_mail_v1(s,t,guest,clock);});
+  assert(launches==0&&s.snapshot(pk).revision==0);
+ }
+ {
+  SqliteActorSync s(pump_db,{},true);
+  auto t=s.claim_leased_v1(pk,"second",11,1000);
+  std::int64_t now=12;auto clock=[&]{return now;};
+  auto recovery=CounterTurn::pump_guarded_mail_v1(s,t,guest,clock);
+  assert(recovery.kind==Kind::retry_scheduled&&!recovery.receipt&&launches==0);
+  assert(CounterTurn::pump_guarded_mail_v1(s,t,guest,clock).kind==Kind::idle);
+  now=112;
+  auto first=CounterTurn::pump_guarded_mail_v1(s,t,guest,clock);
+  assert(first.kind==Kind::committed&&first.receipt&&first.receipt->reply=="2"&&launches==1);
+  auto second=CounterTurn::pump_guarded_mail_v1(s,t,guest,clock);
+  assert(second.kind==Kind::committed&&second.receipt&&second.receipt->reply=="5"&&launches==2);
+  assert(CounterTurn::pump_guarded_mail_v1(s,t,guest,clock).kind==Kind::idle);
+ }
  std::filesystem::remove_all(dir);
 }
